@@ -1,0 +1,636 @@
+import { useState } from "react";
+import { UploadCloud, WandSparkles, Settings2, Check, Cable, Unplug, ChevronDown } from "lucide-react";
+import { api, reason } from "@/lib/api";
+import type { Settings, SettingsPatch, SettingsTestResponse, User } from "@/lib/types";
+import { Modal, savePortrait } from "./UI";
+
+export function AuthModal({
+  hasAnyUsers,
+  close,
+  onAuthenticated,
+}: {
+  hasAnyUsers: boolean;
+  close: () => void;
+  onAuthenticated: (user: User) => void | Promise<void>;
+}) {
+  const [mode, setMode] = useState<"login" | "register">(hasAnyUsers ? "login" : "register");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const registering = mode === "register";
+
+  async function submit(form: FormData) {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    const credentials = {
+      username: String(form.get("username")).trim(),
+      password: String(form.get("password")),
+    };
+    try {
+      const res = registering
+        ? await api.register({
+            ...credentials,
+            display_name: String(form.get("display_name")).trim() || undefined,
+          })
+        : await api.login(credentials);
+      await onAuthenticated(res.user);
+    } catch (e) {
+      setError(reason(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal title="Velvet 账号" close={close} busy={busy} error={error}>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submit(new FormData(e.currentTarget));
+        }}
+      >
+        <fieldset disabled={busy} className="stack min-w-0">
+          <div className="grid grid-cols-2 gap-1 rounded-xl bg-black/20 p-1">
+            {(["login", "register"] as const).map((tab) => (
+              <button
+                key={tab}
+                type="button"
+                aria-pressed={tab === mode}
+                className="py-2 text-sm text-zinc-400 aria-pressed:bg-violet-500/25 aria-pressed:text-violet-100"
+                onClick={() => {
+                  setMode(tab);
+                  setError("");
+                }}
+              >
+                {tab === "login" ? "登录账号" : "注册新账号"}
+              </button>
+            ))}
+          </div>
+          {!hasAnyUsers && (
+            <p className="rounded-xl border border-amber-300/25 bg-amber-400/10 p-3 text-sm text-amber-100">
+              当前尚未创建账号。首个注册账号将自动成为管理员，并接管本机已有对话与角色存档。
+            </p>
+          )}
+          <label>
+            用户名
+            <input
+              name="username"
+              required
+              minLength={3}
+              maxLength={32}
+              autoComplete="username"
+              placeholder="3–32 个字符，可用中文、字母、数字、点、下划线和短横线"
+            />
+          </label>
+          {registering && (
+            <label>
+              显示昵称
+              <input
+                name="display_name"
+                maxLength={60}
+                autoComplete="nickname"
+                placeholder="选填，默认使用用户名"
+              />
+            </label>
+          )}
+          <label>
+            密码
+            <input
+              key={mode}
+              type="password"
+              name="password"
+              required
+              minLength={6}
+              maxLength={128}
+              autoComplete={registering ? "new-password" : "current-password"}
+              placeholder="至少 6 个字符"
+            />
+          </label>
+          <button className="primary">{registering ? "注册并登录" : "登录"}</button>
+        </fieldset>
+      </form>
+    </Modal>
+  );
+}
+
+const examples = [
+  "他来参加我的婚礼，却带着十年后我写给他的求救信。",
+  "我在暴雪封山的旅馆醒来，失踪三年的恋人说我们昨天才分手。",
+  "星舰最后一次跃迁前，指挥官把唯一的返航名额写成了我的名字。",
+];
+type Props = {
+  busy: boolean;
+  run: (work: () => Promise<void>) => void;
+  enter: (id: string) => Promise<void>;
+};
+export function Compiler({ busy, run, enter }: Props) {
+  const [hook, setHook] = useState("");
+  return (
+    <form
+      className="stack"
+      onSubmit={(e) => {
+        e.preventDefault();
+        const form = new FormData(e.currentTarget);
+        run(async () => {
+          const c = await api.compile({
+            hook: hook.trim(),
+            name: String(form.get("name")).trim() || undefined,
+            category: String(form.get("category")).trim() || undefined,
+          });
+          await enter(c.id);
+        });
+      }}
+    >
+      <label>
+        一句话故事
+        <textarea
+          required
+          value={hook}
+          onChange={(e) => setHook(e.target.value)}
+          rows={4}
+          maxLength={600}
+          placeholder="谁在什么场合，说了一句不该说的话？"
+        />
+      </label>
+      <div className="flex gap-3">
+        <label>
+          角色名
+          <input name="name" maxLength={120} placeholder="选填" />
+        </label>
+        <label>
+          题材
+          <input name="category" maxLength={120} placeholder="选填" />
+        </label>
+      </div>
+      <p className="muted">试试这些开场</p>
+      {examples.map((text) => (
+        <button type="button" key={text} className="option" onClick={() => setHook(text)}>
+          {text}
+        </button>
+      ))}
+      <button className="primary" disabled={busy || !hook.trim()}>
+        <WandSparkles /> {busy ? "正在编写故事开场…" : "生成故事开场与 8 条暗线，立即入戏"}
+      </button>
+    </form>
+  );
+}
+export function Importer({ busy, run, enter }: Props) {
+  const [over, setOver] = useState(false);
+  const [file, setFile] = useState<File>();
+  return (
+    <div className="stack">
+      <label
+        className={"drop " + (over ? "over" : "")}
+        onDragOver={(e) => {
+          e.preventDefault();
+          setOver(true);
+        }}
+        onDragLeave={() => setOver(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setOver(false);
+          setFile(e.dataTransfer.files[0]);
+        }}
+      >
+        <UploadCloud size={38} />
+        {file?.name || "拖放文件到这里，或点击选择"}
+        <input
+          className="sr-only"
+          type="file"
+          accept=".png,.json"
+          onChange={(e) => setFile(e.target.files?.[0])}
+        />
+        <small>SillyTavern V2 / V3 · PNG 或 JSON · 最大 8 MiB</small>
+      </label>
+      <p className="muted">保留角色开场白与内嵌故事书，PNG 立绘将持久化保存在你的账号空间中。</p>
+      <button
+        className="primary"
+        disabled={busy || !file}
+        onClick={() =>
+          file &&
+          run(async () => {
+            if (!/\.(png|json)$/i.test(file.name) || file.size > 8 * 1024 ** 2)
+              throw new Error("请选择不超过 8 MiB 的 PNG 或 JSON 文件。");
+            const c = await api.importCard(file);
+            if (!c.avatar_url && /\.png$/i.test(file.name) && c.avatar_svg.trim().startsWith("<svg")) {
+              try {
+                await savePortrait(c.id, file);
+              } catch {
+                try {
+                  sessionStorage.setItem("velvet-warning", "浏览器未保存立绘，已使用默认头像。");
+                } catch {
+                  /* Storage is disabled. The API still has the card. */
+                }
+              }
+            }
+            await enter(c.id);
+          })
+        }
+      >
+        <UploadCloud />
+        导入并入戏
+      </button>
+    </div>
+  );
+}
+const presets = [
+  {
+    id: "gateway",
+    label: "AI Gateway 顶配 (V4-Pro + 真人语音 + 锁脸生图)",
+    values: {
+      base_url: "http://aigateway.prod.qima-inc.com/yz/v1",
+      rp_standard_model: "deepseek-v4-pro",
+      rp_limitless_model: "deepseek-v4.1-flash-1214",
+      utility_fast_model: "deepseek-v4.1-flash-1214",
+      image_base_url: "http://aigateway.prod.qima-inc.com/yz/v1beta",
+      image_model: "gemini-3.1-flash-image-preview",
+    },
+  },
+  {
+    id: "deepseek",
+    label: "DeepSeek 官方直连",
+    values: {
+      base_url: "https://api.deepseek.com/v1",
+      rp_standard_model: "deepseek-chat",
+      rp_limitless_model: "deepseek-chat",
+      utility_fast_model: "deepseek-chat",
+    },
+  },
+  {
+    id: "siliconflow",
+    label: "SiliconFlow 硅基流动",
+    values: {
+      base_url: "https://api.siliconflow.cn/v1",
+      rp_standard_model: "deepseek-ai/DeepSeek-V3",
+      rp_limitless_model: "Qwen/Qwen2.5-72B-Instruct",
+      utility_fast_model: "Qwen/Qwen2.5-7B-Instruct",
+      image_base_url: "https://api.siliconflow.cn/v1",
+      image_model: "black-forest-labs/FLUX.1-schnell",
+    },
+  },
+  {
+    id: "openrouter",
+    label: "OpenRouter 双通道",
+    values: {
+      base_url: "https://openrouter.ai/api/v1",
+      rp_standard_model: "deepseek/deepseek-chat",
+      rp_limitless_model: "anthracite-org/magnum-v4-72b",
+      utility_fast_model: "google/gemini-2.5-flash",
+    },
+  },
+  {
+    id: "local",
+    label: "本地 Ollama / 自定义",
+    values: { base_url: "http://127.0.0.1:11434/v1" },
+  },
+] as const;
+
+export function OfflineBanner({
+  chat = false,
+  readOnly = false,
+  busy,
+  open,
+}: {
+  chat?: boolean;
+  readOnly?: boolean;
+  busy: boolean;
+  open: () => void;
+}) {
+  return (
+    <div
+      className={
+        "flex shrink-0 items-center gap-2 rounded-xl border border-amber-300/35 bg-amber-400/10 text-amber-100 " +
+        (chat ? "mx-3 my-1 px-3 py-2 text-xs" : "mb-5 px-4 py-3 max-sm:flex-wrap max-sm:text-xs")
+      }
+    >
+      <Unplug size={17} className="text-amber-300 max-sm:hidden" />
+      <p className="flex-1 leading-relaxed">
+        {chat
+          ? "当前未配置大模型 API Key（处于离线界面演示，无法理解自由对话）"
+          : "当前未接入大模型 API（仅界面演示，无法真实自由对话）"}
+      </p>
+      <button
+        className="shrink-0 bg-violet-600 px-3 py-2 text-xs text-white hover:bg-violet-500!"
+        disabled={busy}
+        onClick={open}
+      >
+        {readOnly ? "查看配置状态" : chat ? "接入真实大模型" : "立即接入大模型 (10秒配置)"}
+      </button>
+    </div>
+  );
+}
+
+type ProviderFields = Omit<
+  Settings,
+  `has_${string}` | `masked_${string}`
+>;
+
+export function SettingsForm({
+  settings: s,
+  isAdmin = true,
+  busy,
+  run,
+  saved,
+}: {
+  settings: Settings;
+  isAdmin?: boolean;
+  busy: boolean;
+  run: Props["run"];
+  saved: (s: Settings) => void;
+}) {
+  const [fields, setFields] = useState<ProviderFields>({
+    base_url: s.base_url,
+    limitless_base_url: s.limitless_base_url,
+    embedding_model: s.embedding_model,
+    rp_standard_model: s.rp_standard_model,
+    rp_limitless_model: s.rp_limitless_model,
+    utility_fast_model: s.utility_fast_model,
+    image_base_url: s.image_base_url,
+    image_model: s.image_model,
+  });
+  const [testing, setTesting] = useState<"primary" | "limitless">();
+  const [target, setTarget] = useState<"primary" | "limitless">("primary");
+  const [limitlessKey, setLimitlessKey] = useState("");
+  const [clearLimitless, setClearLimitless] = useState(false);
+  const [result, setResult] = useState<SettingsTestResponse>();
+  const [expanded, setExpanded] = useState(false);
+  const [key, setKey] = useState("");
+  const [imageKey, setImageKey] = useState("");
+  const [clear, setClear] = useState(false);
+  const [clearImage, setClearImage] = useState(false);
+  if (!isAdmin) {
+    return (
+      <div className="stack rounded-xl border border-violet-400/20 bg-violet-500/10 p-4">
+        <h3>
+          <Settings2 /> 当前由站点管理员统一维护模型与图像网关
+        </h3>
+        <p className="text-sm text-violet-100">
+          {s.has_api_key ? "云端大模型已就绪 (" + s.rp_standard_model + ")"
+            : s.has_limitless_api_key ? "Limitless 通道已配置" : "管理员尚未配置 API Key"}
+        </p>
+      </div>
+    );
+  }
+  const selected = presets.find((p) => p.values.base_url === fields.base_url);
+  const local = selected?.id === "local";
+  const changed = fields.base_url.trim().replace(/\/+$/, "") !== s.base_url.replace(/\/+$/, "");
+  const limitlessChanged =
+    fields.limitless_base_url.trim().replace(/\/+$/, "") !== s.limitless_base_url.replace(/\/+$/, "") ||
+    (!fields.limitless_base_url.trim() && changed);
+  const imageChanged =
+    fields.image_base_url.trim().replace(/\/+$/, "") !== s.image_base_url.replace(/\/+$/, "");
+  const sharedGatewayImage =
+    fields.image_base_url.includes("/yz") &&
+    !imageKey.trim() &&
+    (imageChanged || !s.has_image_api_key || clearImage);
+
+  function update(values: Partial<ProviderFields>) {
+    if (values.base_url !== undefined && values.base_url !== fields.base_url) {
+      setKey("");
+      setClear(false);
+    }
+    if ((values.limitless_base_url !== undefined && values.limitless_base_url !== fields.limitless_base_url) ||
+        (values.base_url !== undefined && values.base_url !== fields.base_url && !fields.limitless_base_url)) {
+      setLimitlessKey("");
+      setClearLimitless(false);
+    }
+    if (values.base_url && fields.limitless_base_url) {
+      values = { ...values, rp_limitless_model: fields.rp_limitless_model };
+    }
+    if (values.image_base_url !== undefined && values.image_base_url !== fields.image_base_url) {
+      setImageKey("");
+      setClearImage(false);
+    }
+    setFields({ ...fields, ...values });
+    setResult(undefined);
+  }
+  function field(name: keyof ProviderFields, label: string) {
+    const url = name.endsWith("url");
+    return (
+      <label>
+        {label}
+        <input
+          required={name !== "limitless_base_url"}
+          placeholder={name === "limitless_base_url" ? "留空则共用主对话 Base URL" : undefined}
+          name={name}
+          type={url ? "url" : "text"}
+          list={name === "image_model" ? "models" : undefined}
+          maxLength={url ? 8000 : 120}
+          value={fields[name]}
+          onChange={(e) => update({ [name]: e.target.value })}
+        />
+      </label>
+    );
+  }
+  function secret(channel: "primary" | "limitless" | "image") {
+    const [label, name, mask, modified, value, setValue, clearing, setClearing] = ({
+      primary: ["对话", "api_key", s.masked_api_key, changed, key, setKey, clear, setClear],
+      limitless: ["Limitless", "limitless_api_key", s.masked_limitless_api_key, limitlessChanged,
+        limitlessKey, setLimitlessKey, clearLimitless, setClearLimitless],
+      image: ["图像", "image_api_key", s.masked_image_api_key, imageChanged, imageKey, setImageKey,
+        clearImage, setClearImage],
+    } as const)[channel];
+    return (
+      <div className="flex items-end gap-2">
+        <label>
+          {label} API Key
+          <input
+            type="password"
+            autoComplete="off"
+            name={name}
+            value={value}
+            disabled={clearing}
+            onChange={(e) => setValue(e.target.value)}
+            placeholder={mask && !modified ? mask + " · 留空保留" : "粘贴当前服务商的 API Key"}
+            maxLength={2048}
+          />
+        </label>
+        {mask && !modified && (
+          <label className="inline-check">
+            <input
+              type="checkbox"
+              checked={clearing}
+              onChange={(e) => setClearing(e.target.checked)}
+            />
+            清除
+          </label>
+        )}
+      </div>
+    );
+  }
+  function patch(): SettingsPatch {
+    return {
+      ...fields,
+      api_key: key.trim() || undefined,
+      clear_api_key: clear,
+      limitless_base_url: fields.limitless_base_url || (s.limitless_base_url ? "" : undefined),
+      limitless_api_key: limitlessKey.trim() || undefined,
+      clear_limitless_api_key: clearLimitless,
+      image_api_key: clearImage ? "" : imageKey.trim() || undefined,
+    };
+  }
+  function test(channel: "primary" | "limitless") {
+    run(async () => {
+      setTesting(channel);
+      setTarget(channel);
+      setResult(undefined);
+      try {
+        setResult(await api.testSettings({ ...patch(), target: channel }));
+      } catch (e) {
+        setResult({
+          ok: false,
+          model: channel === "primary" ? fields.rp_standard_model : fields.rp_limitless_model,
+          preview: "",
+          latency_ms: 0,
+          error: reason(e),
+        });
+      } finally {
+        setTesting(undefined);
+      }
+    });
+  }
+  return (
+    <form
+      onChange={() => setResult(undefined)}
+      onSubmit={(e) => {
+        e.preventDefault();
+        run(async () => saved(await api.save(patch())));
+      }}
+    >
+      <fieldset className="stack min-w-0" disabled={busy}>
+        <h3>
+          <Settings2 /> 选择服务商
+        </h3>
+        <div className="grid grid-cols-2 gap-2">
+          {presets.map((p) => (
+            <button
+              key={p.label}
+              type="button"
+              aria-pressed={selected === p}
+              className="first:col-span-2 min-h-10 rounded-full! border-white/20! bg-white/5 px-2 py-1.5 text-[13px] aria-pressed:border-violet-400! aria-pressed:bg-violet-500/25 aria-pressed:text-violet-100 max-sm:text-xs"
+              onClick={() => {
+                // A different provider's chat key must not be reused by the Gateway image preset.
+                if (!("image_base_url" in p.values) && sharedGatewayImage) {
+                  const restore = !s.image_base_url.includes("/yz");
+                  update({
+                    ...p.values,
+                    image_base_url: restore ? s.image_base_url : "https://api.together.xyz/v1",
+                    image_model: restore ? s.image_model : "black-forest-labs/FLUX.1-schnell",
+                  });
+                } else {
+                  update(p.values);
+                }
+                setExpanded(p.id === "local");
+              }}
+            >
+              {p.label}
+            </button>
+          ))}
+        </div>
+        {selected?.id === "gateway" && (
+          <small>只需填写对话 API Key。朗读时会发送台词，生图时会发送场景和可用的角色立绘。</small>
+        )}
+        {selected?.id === "openrouter" && <small>推荐用于无限制 RP，可分别设置标准与备用模型。</small>}
+        {local && (
+          <small>请填写已安装的模型名。本地服务免鉴权时，可在对话密钥栏填入 ollama 启用模型。</small>
+        )}
+        {secret("primary")}
+        <details open={expanded} onToggle={(e) => setExpanded(e.currentTarget.open)}>
+          <summary className="flex! w-full py-1 text-[13px] text-violet-200">
+            对话模型与地址
+            <span className="ml-auto min-w-0 truncate text-zinc-300">{fields.rp_standard_model}</span>
+            <ChevronDown size={16} />
+          </summary>
+          <div className="stack pt-3">
+            {field("base_url", "Base URL")}
+            {field("rp_standard_model", "标准角色扮演")}
+            {field("utility_fast_model", "快速辅助模型")}
+            {field("embedding_model", "记忆与故事书向量模型")}
+          </div>
+        </details>
+        <details>
+          <summary className="flex! w-full py-1 text-[13px] text-violet-200">
+            Limitless 独立破限网关（选填 · 双网关分流）
+            <ChevronDown className="ml-auto shrink-0" size={16} />
+          </summary>
+          <div className="stack pt-3">
+            <small>开启 Limitless 或标准模型拒答时，对话会发送到此通道。独立地址需单独填写密钥。</small>
+            <div className="flex flex-wrap gap-2 text-xs">
+              <button type="button" className="secondary" onClick={() => update({
+                limitless_base_url: "https://openrouter.ai/api/v1",
+                rp_limitless_model: "anthracite-org/magnum-v4-72b",
+              })}>
+                填入 OpenRouter 破限预设 (Magnum-72B)
+              </button>
+              <button type="button" className="secondary" onClick={() => {
+                update({
+                  limitless_base_url: "",
+                  rp_limitless_model: selected && "rp_limitless_model" in selected.values
+                    ? selected.values.rp_limitless_model : fields.rp_standard_model,
+                });
+                setLimitlessKey("");
+                setClearLimitless(!s.limitless_base_url && s.has_limitless_api_key && !changed);
+              }}>
+                跟随主对话网关
+              </button>
+            </div>
+            {field("limitless_base_url", "Limitless Base URL")}
+            {secret("limitless")}
+            {field("rp_limitless_model", "Limitless / 破限模型 ID")}
+            <button type="button" className="secondary" onClick={() => test("limitless")}>
+              <Cable /> {testing === "limitless" ? "测试中…" : "测试 Limitless 通道"}
+            </button>
+          </div>
+        </details>
+        <details>
+          <summary className="flex! w-full py-1 text-[13px] text-violet-200">
+            图像模型与密钥
+            <span className="ml-auto text-zinc-300">选填</span>
+            <ChevronDown size={16} />
+          </summary>
+          <div className="stack pt-3">
+            {field("image_base_url", "图像 Base URL")}
+            {secret("image")}
+            {field("image_model", "图像模型")}
+            <datalist id="models">
+              <option value="gemini-3.1-flash-image-preview" />
+              <option value="black-forest-labs/FLUX.1-Kontext-dev" />
+              <option value="black-forest-labs/FLUX.1-schnell" />
+            </datalist>
+          </div>
+        </details>
+        <p className="muted">
+          密钥明文保存在本机后端。云端服务将收到相关剧情。更换地址后，请重新填写对应密钥。
+        </p>
+        {((s.has_api_key && changed && !key.trim()) ||
+          (s.has_limitless_api_key && limitlessChanged && !limitlessKey.trim()) ||
+          (s.has_image_api_key && imageChanged && !imageKey.trim())) && (
+          <p role="alert" className="text-xs text-amber-200">
+            服务地址已更改，保存时会清除未重新填写的旧密钥。
+          </p>
+        )}
+        {result &&
+          (result.ok ? (
+            <div role="status" className="rounded-lg bg-emerald-400/10 px-3 py-2 text-emerald-200">
+              <strong>✓ {target === "limitless" ? "Limitless" : "主通道"} 连接成功 ({result.latency_ms}ms)</strong>
+              <p className="text-xs">
+                {result.model} · {result.preview}
+              </p>
+            </div>
+          ) : (
+            <p role="alert" className="rounded-lg bg-red-400/10 px-3 py-2 text-red-200">
+              {target === "limitless" ? "Limitless" : "主通道"} · {result.error}
+            </p>
+          ))}
+        <div className="grid grid-cols-2 gap-2 max-sm:text-xs">
+          <button type="button" className="secondary" disabled={busy || clear} onClick={() => test("primary")}>
+            <Cable /> {testing === "primary" ? "测试中…" : "测试连通性"}
+          </button>
+          <button className="primary" disabled={busy}>
+            <Check /> 保存配置
+          </button>
+        </div>
+      </fieldset>
+    </form>
+  );
+}

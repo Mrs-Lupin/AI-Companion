@@ -1,0 +1,134 @@
+"""Bound per-turn suggestions, award discoveries once, and replay saved deltas."""
+import re
+
+from ..schemas import MemorySheet
+from ..core.lorebook import new_clues, secret_count
+
+
+MILESTONES = ("stage1_wavering", "stage2_devotion")
+
+
+def stage_number(affection, secrets):
+    if affection >= 55 or secrets >= 3:
+        return 2
+    if affection >= 26 or secrets >= 2:
+        return 1
+    return 0
+
+
+def current_stage(session, entries):
+    return stage_number(session["affection"], secret_count(entries, session["triggered_lore_ids"]))
+
+
+def initial(c):
+    return dict(affection=c["initial_affection"], trust=c["initial_trust"], tension=c["initial_tension"],
+                current_mood=c["initial_mood"], current_location=c["initial_location"],
+                character_outfit=c["initial_outfit"], triggered_lore_ids=[], chapter_completed=False,
+                rolling_summary="", turn_count=0, memory_sheet=MemorySheet().model_dump(), memory_updated_turn=0,
+                last_user_active_at=None, last_proactive_at=None, proactive_count_since_reply=0)
+
+
+def active(message):
+    return message["variants"][message["active_index"]]
+
+
+def apply_delta(state, delta):
+    for key, value in delta.items():
+        if key in ("affection", "trust", "tension", "turn_count"):
+            state[key] += value
+        elif key == "triggered_lore_ids":
+            state[key] = list(dict.fromkeys(state[key] + value))
+        elif key in ("current_mood", "current_location", "character_outfit", "chapter_completed"):
+            state[key] = value
+
+
+def replay(character, messages):
+    state = initial(character)
+    for message in messages:
+        if message["role"] == "user":
+            state.update(last_user_active_at=message["created_at"], last_proactive_at=None,
+                         proactive_count_since_reply=0)
+        if delta := active(message)["state_delta"]:
+            apply_delta(state, delta)
+            if delta.get("proactive"):
+                state["last_proactive_at"] = message["created_at"]
+                state["proactive_count_since_reply"] += 1
+    return state
+
+
+def summary(messages):
+    # Rebuild from the selected variants, including edits to older messages.
+    excerpts = []
+    for msg in messages:
+        if msg["seq"] == 1:
+            continue
+        content = " ".join(active(msg)["content"].split())
+        speaker = {"assistant": "角色", "user": "玩家", "system_event": "分支"}[msg["role"]]
+        excerpts.append(f"{speaker}：{content[:72]}")
+    return " / ".join(excerpts[-40:])
+
+
+def reaction(text, discovery):
+    if re.search("讨厌|滚|恨你|不信|再也不见|别碰|分手|骗我|推开|扇|(?:别|不要)(?:亲|吻)", text):
+        return -5, -4, 8, "刺痛，强作镇定"
+    if re.search("吻|(?<![父母])亲(?!人|戚|属|情|自|眼|手|口|爱)|咬(?!牙)", text):
+        return 8, -2 if "暴力" in text else 2, 12, "呼吸凌乱，防线失守"
+    if re.search("拽|拉|推", text):
+        return 3, 0, 8, "猝不及防，浑身绷紧"
+    if re.search("哭|(?<!心)疼|流泪", text):
+        return 4, 2, 7, "心口发紧，欲言又止"
+    if re.search("留|别走|不要走", text):
+        return 5, 3, 5, "动摇，舍不得松手"
+    if re.search("走(?!廊|进|到|向)|离开", text):
+        return 2, 0, 6, "迟疑，想要挽留"
+    if re.search("抱|信你|相信|喜欢|担心|爱你|谢谢|陪你|牵|一起|别怕|心疼|对不起", text):
+        return 7, 5, -7, "动容，放下戒心"
+    return 3, 2, 4 if discovery else -2, "心事被撞破" if discovery else ""
+
+
+def advance(session, character, entries, hits, text, suggested=None):
+    ids = [e["id"] for e in new_clues(session, hits)]
+    suggested = suggested if isinstance(suggested, dict) else {}
+    closeness, trust, tension, mood = reaction(text, bool(ids))
+    delta = {"turn_count": 1, "triggered_lore_ids": ids}
+    for key, default, low, high, bonus in (
+        ("affection", closeness, -8, 10, min(4, len(ids) * 2)),
+        ("trust", trust, -6, 8, len(ids)),
+        ("tension", tension, -12, 12, 0),
+    ):
+        proposal = suggested.get(key + "_delta")
+        change = max(low, min(high, proposal)) if type(proposal) is int else default
+        value = session[key]
+        floor = -20 if key == "affection" else 0
+        delta[key] = max(floor, min(100, value + change + bonus)) - value
+    affection = session["affection"] + delta["affection"]
+    delta["current_mood"] = mood or ("欲言又止" if affection < 55 else "坦然，期待")
+    locations = {"char_luchenzhou": ["露台", "花园", "宴会厅", "旧公寓"],
+                 "char_xielin": ["审讯室", "档案室", "走廊", "医务室"],
+                 "char_kael": ["安全屋", "天台", "面馆", "电梯"]}
+    for place in locations.get(character["id"], ["门外", "窗边", "走廊", "露台"]):
+        if re.search(r"(?:去|走到|来到|走进|回到|前往|带我去).{0,4}" + place, text):
+            delta["current_location"] = place
+            break
+    # Accept an explicit arrival in a player-authored scene, without treating a wish as travel.
+    arrival = re.search(r"(?:^|[。！\n*，])\s*(?:我们|两人|我和你)?(?:已经)?(?:来到了|抵达了|走进了)"
+                        r"([\w· -]{2,24})(?=[。！\n*，,]|$)", text)
+    if arrival:
+        delta["current_location"] = arrival[1].strip()
+    for item in ("西装", "手套", "风衣", "外套"):
+        if item in session["character_outfit"] and re.search(r"(?:脱下|脱掉|摘下|取下).{0,5}" + item, text):
+            delta["character_outfit"] = {"西装": "白衬衫，领口微松", "手套": "深蓝军校制服，露出手腕",
+                                         "风衣": "黑色背心，金属耳扣", "外套": "浅色衬衫"}[item]
+    if re.search("穿回|重新戴上|穿上外套", text):
+        delta["character_outfit"] = character["initial_outfit"]
+    for field, target in (("mood", "current_mood"), ("location", "current_location"), ("outfit", "character_outfit")):
+        value = suggested.get(field)
+        if isinstance(value, str) and re.fullmatch(r"[^<>\r\n]{1,120}", value.strip()):
+            delta[target] = value.strip()
+    for field in ("current_location", "character_outfit"):
+        if delta.get(field) == session[field]:
+            delta.pop(field, None)
+    total = secret_count(entries, session["triggered_lore_ids"] + ids)
+    # Legacy flag records the first breakthrough even if affection later falls.
+    delta["chapter_completed"] = session["chapter_completed"] or stage_number(affection, total) == 2
+    return delta

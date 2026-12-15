@@ -1,0 +1,9 @@
+.venv/
+node_modules/
+.next/
+backend/data/*.db*
+backend/data/runtime_settings.json*
+.env
+__pycache__/
+.pytest_cache/
+backend/data/uploads/

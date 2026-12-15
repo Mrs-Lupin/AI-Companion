@@ -1,0 +1,81 @@
+"""Time-passage checks and assistant-only beats with immutable replay deltas."""
+from datetime import datetime, timezone
+
+from .. import db
+from ..core.llm_router import LLMRouter
+from ..core.prompt_engine import build_prompt
+from . import state_machine as state
+
+MIN_IDLE_MINUTES = 30
+MAX_UNANSWERED_PROACTIVE = 2
+MOODS = ("冷着脸看时间，指尖微躁", "频频看手机，心神不宁", "压不住牵挂，主动寻来")
+BEATS = {
+    "char_luchenzhou": ("陆沉舟把早已凉透的茶推开。屏幕亮了又暗，他终于摘下腕表，搁在桌边。",
+                      "有空回个字。车还在楼下。", "司机我让他先回了。你要走的话，我送你。"),
+    "char_xielin": ("谢凛的钢笔停在落款处，墨水洇过一条横线。他换了张纸，还是没能写下日期。",
+                   "这段时间，算我欠你。还愿意接着说吗？", "刚才那句不记进笔录。只当是我想知道你还好吗。"),
+    "char_kael": ("凯尔把糖纸叠成一只小船，推到空着的杯子旁。通讯器亮起，指尖的糖渍在屏上留了一道痕。",
+                  "小老板，计时器我可停了。赏个回音？", "再不出声，我可要拿那颗糖抵等你的工钱了。"),
+}
+
+
+def elapsed_label(minutes: float) -> str:
+    if minutes < 90:
+        return f"{round(minutes)} 分钟后"
+    if minutes < 360:
+        return f"{max(1, round(minutes / 60))} 小时后 · 夜色渐深"
+    if minutes < 1440:
+        return "隔天清晨"
+    return f"{max(1, round(minutes / 1440))} 天后"
+
+
+async def proactive_variant(game, delta, label, reason_hint=None, angle=0):
+    c, s = game.character, game.session
+    action, first, second = BEATS.get(c["id"], (
+        f"{c['name']}把写到一半的话删掉。隔了一会儿，屏幕上又跳出一行短短的字。",
+        "刚才那句话，你还想听完吗？", "我还在。等你想说的时候再说，好吗？"))
+    followup = ((s.get("proactive_count_since_reply") or 0) + angle) % 2
+    if followup:
+        action = f"{c['name']}盯着上一条消息，又把手指从撤回键上挪开。"
+    offline = f'*{label}，{s["current_location"]}。{action}*\n\n"{second if followup else first}"'
+    choices = ["告诉他刚才为什么没回话", "问他是不是一直在等我", "轻声说「我在，你接着说」"]
+    prompt = build_prompt(c, game.persona, s, game.history, [], game.entries, angle)
+    hint = f"（情境素材：{reason_hint}）" if reason_hint else ""
+    prompt.append(dict(role="user", content=(
+        f"【时光流逝：{label}。玩家在上一幕后一直没有回应{hint}。请以{c['name']}的身份主动打破沉默，"
+        '发来一段符合当前场景、阶段锁与性格的动作和环境描写与简短口语试探（90~180字，严格使用 *动作* 与 "台词" 分段），'
+        '并在末尾附上 <choices>["选项一","选项二","选项三"]</choices>。禁止重复上一句台词。】')))
+    router = LLMRouter(game.config, session_id=s["id"])
+    async for _ in router.generate(prompt, offline, choices, limitless=s["limitless_mode"], stream=False, angle=angle):
+        pass
+    return dict(content=router.content, model_used=router.model_used, triggered_lores=[],
+                choices=router.choices, state_delta=delta, created_at=db.now())
+
+
+async def check_and_generate_proactive(game, simulate_minutes: int = 0, reason_hint: str | None = None):
+    s = game.session
+
+    def skip(reason):
+        return dict(triggered=False, reason=reason, elapsed_label="", message=None)
+
+    if (s.get("proactive_count_since_reply") or 0) >= MAX_UNANSWERED_PROACTIVE:
+        return skip("cooldown_max_unanswered")
+    if not simulate_minutes and s["turn_count"] < 1:
+        return skip("no_prior_turns")
+    anchor = s.get("last_proactive_at") or s.get("last_user_active_at") or s["updated_at"]
+    now = datetime.fromisoformat(db.now())
+    then = datetime.fromisoformat(anchor) if anchor else now
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=timezone.utc)
+    minutes = max(0, (now - then).total_seconds() / 60) + simulate_minutes
+    if minutes < MIN_IDLE_MINUTES:
+        return skip("idle_too_short")
+    label = elapsed_label(minutes)
+    tension = s["tension"]
+    delta = dict(turn_count=0, triggered_lore_ids=[], affection=0,
+                 trust=-1 if minutes >= 180 and s["trust"] > 10 and s["affection"] < 40 else 0,
+                 tension=min(100, tension + (3 if tension >= 45 else 2)) - tension,
+                 current_mood=MOODS[state.current_stage(s, game.entries)], proactive=True,
+                 elapsed_minutes=round(minutes))
+    return dict(triggered=True, reason="ok", elapsed_label=label,
+                variant_data=await proactive_variant(game, delta, label, reason_hint))
