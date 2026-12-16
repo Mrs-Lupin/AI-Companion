@@ -1,4 +1,5 @@
 "use client";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
@@ -17,10 +18,13 @@ import {
   Pin,
   KeyRound,
   Settings2,
+  MoreHorizontal,
+  Heart,
+  Camera,
   X,
 } from "lucide-react";
 import { useWallet } from "./WalletModal";
-import { api, walletDirty, ApiError, playUrl, reason, syncLegacyBookmarks, watchAccount } from "@/lib/api";
+import { api, assetUrl, walletDirty, ApiError, playUrl, reason, syncLegacyBookmarks, watchAccount } from "@/lib/api";
 import type {
   AuthState,
   User,
@@ -34,7 +38,7 @@ import type {
   Suggestion,
   Settings,
 } from "@/lib/types";
-import { Loading, Modal, Portrait, Picture, HistoryList, safeImage, illustrated } from "./UI";
+import { Loading, Modal, ConfirmModal, Portrait, Picture, HistoryList, safeImage, illustrated } from "./UI";
 import { Dossier, StageVideo } from "./Profile";
 import { Story, useVoice, type Edit } from "./Story";
 import { Composer, type Tool } from "./Composer";
@@ -47,6 +51,7 @@ const titles = {
   settings: "模型与图像 API 设置",
   phone: "小手机",
   photo: "拍立得",
+  developing: "正在冲印瞬间…",
   branch: "如果 · 平行世界",
   diary: "羁绊里程碑 · 私密手记",
   album: "羁绊里程碑 · 回忆相册",
@@ -113,6 +118,7 @@ export default function Stage({ id }: { id: string }) {
     return (
       <AuthModal
         hasAnyUsers={account.auth.has_any_users}
+        smtpConfigured={account.settings.smtp_configured}
         close={() => router.push("/")}
         onAuthenticated={() => {
           // Discovery retries a failed import from the retained local copy.
@@ -223,6 +229,11 @@ function Player({
   const [lore, setLore] = useState<Lore>();
   const [memory, setMemory] = useState("");
   const [origin, setOrigin] = useState<Panel>();
+  const [developing, setDeveloping] = useState<"snap" | "video">();
+  const [rewindTarget, setRewindTarget] = useState<string>();
+  const [upgradePrompt, setUpgradePrompt] = useState<string>();
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const navMenuRef = useRef<HTMLDivElement>(null);
   const lock = useRef(false);
   const controller = useRef<AbortController | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -230,7 +241,7 @@ function Player({
   const voice = useVoice(s.character_id, s.id, s.current_mood);
   const desktop = useSyncExternalStore(watchDesktop, () => window.matchMedia(desktopQuery).matches, () => true);
   const leftStageVisible = desktop && !scene && !collapsed;
-  const modalOpen = Boolean(panel || wallet.dialogs);
+  const modalOpen = Boolean(panel || wallet.dialogs || rewindTarget || upgradePrompt);
   const photoVideo = panel === "photo" ? safeImage(photo?.video_url || "") : undefined;
   const photoFrame = usePhotoVideo(photoVideo, Boolean(wallet.dialogs));
   const stageEl = useRef<HTMLElement>(null);
@@ -253,7 +264,7 @@ function Player({
   const videoBg = safeImage(s.active_video_url || "");
   const videoMuted = !videoBg || audibleVideo !== videoBg;
   const toggleAudio = videoBg ? () => setAudibleVideo(videoMuted ? videoBg : undefined) : undefined;
-  const backdrop = illustrated(c) ? "/scene_" + c.id.slice(5) + ".webp" : undefined;
+  const backdrop = illustrated(c) ? assetUrl("/scene_" + c.id.slice(5) + ".webp") : undefined;
 
   useEffect(() => {
     let stale = false;
@@ -275,11 +286,75 @@ function Player({
   }, [retry]);
 
   useEffect(() => {
+    const prevTitle = document.title;
+    const subtitle = c.title && c.title !== c.name ? ` · ${c.title}` : "";
+    document.title = `${c.name}${subtitle} | Velvet · 绮幕`;
+    return () => {
+      document.title = prevTitle;
+    };
+  }, [c.name, c.title]);
+
+  useEffect(() => {
+    const onGuestUpgrade = (e: Event) => {
+      const detail = (e as CustomEvent<{ message?: string }>).detail;
+      setUpgradePrompt(
+        detail?.message || "免费试玩已结束，注册正式账号即可完整保留刚才的对话进度，并获赠 80 灵感水晶！",
+      );
+    };
+    window.addEventListener("velvet:guest-upgrade", onGuestUpgrade);
+    return () => window.removeEventListener("velvet:guest-upgrade", onGuestUpgrade);
+  }, []);
+
+  useEffect(() => {
+    if (!mobileNavOpen) return;
+    const onPointer = (e: PointerEvent) => {
+      if (!navMenuRef.current?.contains(e.target as Node)) setMobileNavOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMobileNavOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointer);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onPointer);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [mobileNavOpen]);
+
+  useEffect(() => {
+    if (c.is_builtin || c.avatar_url || !(c.avatar_svg || "").trim().startsWith("<svg")) return;
+    let stale = false;
+    let ticks = 0;
+    const interval = setInterval(() => {
+      ticks += 1;
+      api.profile(c.id, s.id).then((next) => {
+        if (stale) return;
+        if (next.avatar_url) {
+          clearInterval(interval);
+          setGame((prev) => ({ ...prev, c: { ...prev.c, avatar_url: next.avatar_url } }));
+          notify(["✦ 角色专属立绘已绘制完成"]);
+        } else if (ticks >= 8) {
+          clearInterval(interval);
+        }
+      }).catch(() => {});
+    }, 6000);
+    return () => {
+      stale = true;
+      clearInterval(interval);
+    };
+  }, [c.id, c.is_builtin, c.avatar_url, c.avatar_svg, s.id]);
+
+  useEffect(() => {
     try {
       const warning = sessionStorage.getItem("velvet-warning");
       if (warning) {
         sessionStorage.removeItem("velvet-warning");
         queueMicrotask(() => setError(warning));
+      }
+      const savedNotice = sessionStorage.getItem("velvet-notice");
+      if (savedNotice) {
+        sessionStorage.removeItem("velvet-notice");
+        queueMicrotask(() => notify([savedNotice]));
       }
     } catch {}
     return () => {
@@ -392,6 +467,17 @@ function Player({
       setBusy(false);
     }
   }
+  async function requestIdeas(refresh = false): Promise<Suggestion[] | undefined> {
+    setError("");
+    try {
+      return (await api.inspire(s.id, refresh)).suggestions;
+    } catch (e) {
+      if (wallet.handle(e, false)) setError("");
+      else if (e instanceof ApiError && e.status === 401) retry();
+      else setError(reason(e));
+      return undefined;
+    }
+  }
   function checkTime(minutes = 0, hint?: string) {
     const silent = minutes === 0;
     return run(async () => {
@@ -442,7 +528,10 @@ function Player({
       setPending(text);
       setPartial("");
       try {
-        const t = await api.turn(s.id, text, (chunk) => setPartial((v) => v + chunk), ctrl.signal, setStatusLabel);
+        const t = await api.turn(s.id, text, (chunk) => {
+          setStatusLabel("");
+          setPartial((v) => v + chunk);
+        }, ctrl.signal, setStatusLabel);
         const delta = t.session.affection - s.affection;
         // A done frame contains SessionInfo, not the nested collections of a full session.
         const ids = new Set(t.session.triggered_lore_ids);
@@ -473,7 +562,6 @@ function Player({
           t.new_diary?.title,
         );
       } catch (e) {
-        stopped = ctrl.signal.aborted;
         // A late stop can race a committed done frame. Reconcile before allowing another send.
         const saved = await load(s.id);
         applySnapshot(saved);
@@ -481,6 +569,7 @@ function Player({
           if (saved.s.diaries.length > s.diaries.length) notify([], saved.s.diaries.at(-1)?.title);
           return;
         }
+        stopped = ctrl.signal.aborted;
         if (!stopped) throw e;
       } finally {
         controller.current = null;
@@ -492,7 +581,10 @@ function Player({
     return ok && !stopped;
   }
   function rewind(mid: string) {
-    if (!confirm("回退此轮会删除本轮及之后的对话，并按剩余剧情重建记忆。已收藏的手记与拍立得会保留。确定继续？")) return;
+    setRewindTarget(mid);
+  }
+  function confirmRewind(mid: string) {
+    setRewindTarget(undefined);
     void run(async () => {
       const next = await api.rewindMessage(s.id, mid);
       applySnapshot({ s: next, c: await api.profile(c.id, s.id) });
@@ -542,23 +634,34 @@ function Player({
     show();
   }
   function open(tool: Tool | "timelines") {
+    if (tool === "snap" || tool === "video") {
+      setDeveloping(tool);
+      show("developing");
+      void run(async () => {
+        try {
+          const m = tool === "video" ? await api.createVideoMoment(s.id) : await api.snap(s.id);
+          setGame((prev) => ({
+            ...prev,
+            s: {
+              ...prev.s,
+              moments: [...prev.s.moments, m],
+              active_bg_url: tool === "snap" ? m.image_url : prev.s.active_bg_url,
+            },
+          }));
+          setDeveloping(undefined);
+          setPhotoId(m.id);
+          show("photo");
+        } catch (e) {
+          setDeveloping(undefined);
+          show();
+          throw e;
+        }
+      });
+      return;
+    }
     run(async () => {
       if (tool === "branch") setBranchPoint(undefined);
       if (tool === "memory") applySnapshot(await load(s.id));
-      if (tool === "snap" || tool === "video") {
-        const m = tool === "video" ? await api.createVideoMoment(s.id) : await api.snap(s.id);
-        setGame((prev) => ({
-          ...prev,
-          s: {
-            ...prev.s,
-            moments: [...prev.s.moments, m],
-            active_bg_url: tool === "snap" ? m.image_url : prev.s.active_bg_url,
-          },
-        }));
-        setPhotoId(m.id);
-        show("photo");
-        return;
-      }
       if (tool === "persona" || tool === "fresh") setPersonas(await api.personas());
       if (tool === "phone") setPhone(await api.phone(s.id));
       if (tool === "timelines") setRows(await api.sessions(c.id));
@@ -577,6 +680,8 @@ function Player({
       show();
     });
   }
+  const totalLores = c.lorebook?.length ?? 0;
+  const unlockedLores = c.lorebook?.filter((l) => l.is_unlocked).length ?? 0;
   const dossier = { s, c, inspect, busy, activateVideo, generateCover: isAdmin || c.is_owner ? generateCover : undefined };
   return (
     <main
@@ -604,68 +709,162 @@ function Player({
       <div className="vignette" />
       <div className="stage-inner">
         <header className="stage-nav">
-          <button onClick={() => router.push("/")} className="icon" title="返回探索">
+          <button onClick={() => router.push("/")} className="icon shrink-0" title="返回探索">
             <ArrowLeft />
           </button>
-          <button className="identity" title="角色档案" onClick={() => show("profile")} disabled={busy}>
+          <button className="identity" title="角色档案与线索" onClick={() => show("profile")} disabled={busy}>
             <Portrait character={c} />
             <span className="truncate">{c.name}</span>
+            {totalLores > 0 && (
+              <small className="nav-clue min-[831px]:hidden">
+                <KeyRound size={11} />
+                {unlockedLores}/{totalLores}
+              </small>
+            )}
           </button>
-          <span className="story-title truncate">{c.title}</span>
-          <div className="ml-auto flex min-w-0 items-center gap-2 overflow-x-auto">
+          {c.title && c.title !== c.name && <span className="story-title truncate">{c.title}</span>}
+          <div className="ml-auto flex shrink-0 items-center gap-2">
             {wallet.badge}
-            {videoBg && (
-              <>
-                {!leftStageVisible && (
-                  <button className="icon" title="开关动态背景环境音" aria-pressed={!videoMuted} onClick={toggleAudio}>
-                    {videoMuted ? <VolumeX /> : <Volume2 />}
+            <div className="flex items-center gap-2 max-sm:hidden!">
+              {videoBg && (
+                <>
+                  {!leftStageVisible && (
+                    <button className="icon" title="开关动态背景环境音" aria-pressed={!videoMuted} onClick={toggleAudio}>
+                      {videoMuted ? <VolumeX /> : <Volume2 />}
+                    </button>
+                  )}
+                  <button className="icon" title="切换回静态背景" aria-pressed={true} disabled={busy}
+                    onClick={() => run(async () => {
+                      await update({ active_video_url: "" });
+                      setAudibleVideo(undefined);
+                    })}>
+                    <Film />
                   </button>
-                )}
-                <button className="icon" title="切换回静态背景" aria-pressed={true} disabled={busy}
-                  onClick={() => run(async () => {
-                    await update({ active_video_url: "" });
-                    setAudibleVideo(undefined);
-                  })}>
-                  <Film />
+                </>
+              )}
+              {isAdmin && (
+                <Link href="/admin" className="icon" title="运营后台" aria-label="运营后台"><Activity /></Link>
+              )}
+              {(isAdmin || !hasLiveModel(settings)) && (
+                <button
+                  className="icon"
+                  title={titles.settings}
+                  aria-label={titles.settings}
+                  disabled={busy}
+                  onClick={() => show("settings")}
+                >
+                  <Settings2 />
                 </button>
-              </>
-            )}
-            {isAdmin && (
-              <a href="/admin" className="icon" title="运营后台" aria-label="运营后台"><Activity /></a>
-            )}
-            <button
-              className="icon"
-              title={titles.settings}
-              aria-label={titles.settings}
-              disabled={busy}
-              onClick={() => show("settings")}
-            >
-              <Settings2 />
-            </button>
-            {s.diaries.length > 0 && (
-              <button
-                className="gold"
-                title={notice?.diary ? "羁绊里程碑 · 新私密手记" : "查看私密手记"}
-                onClick={() => show("diary")}
-              >
-                <BookHeart />
-                <span>{notice?.diary ? "私密手记已更新" : "私密手记"}</span>
+              )}
+              {s.diaries.length > 0 && (
+                <button
+                  className="gold"
+                  title={notice?.diary ? "羁绊里程碑 · 新私密手记" : "查看私密手记"}
+                  onClick={() => show("diary")}
+                >
+                  <BookHeart />
+                  <span>{notice?.diary ? "私密手记已更新" : "私密手记"}</span>
+                </button>
+              )}
+              <button className="branch" disabled={busy} onClick={() => open("timelines")} title="切换故事线">
+                <GitBranch />
+                {s.parent_session_id ? "平行分支" : "主线"}
+                <ChevronDown size={14} />
               </button>
-            )}
-            <button className="branch" disabled={busy} onClick={() => open("timelines")} title="切换故事线">
-              <GitBranch />
-              {s.parent_session_id ? "平行分支" : "主线"}
-              <ChevronDown size={14} />
-            </button>
-            <button
-              disabled={busy}
-              className="limit"
-              aria-pressed={s.limitless_mode}
-              title="Limitless 无限制"
-              onClick={() => run(() => update({ limitless_mode: !s.limitless_mode }))}
-            >
-              <InfinityIcon /> <span>Limitless 无限制</span>
-            </button>
+              <button
+                disabled={busy}
+                className="limit"
+                aria-pressed={s.limitless_mode}
+                title="Limitless 无限制（每轮 2 水晶）"
+                onClick={() => run(() => update({ limitless_mode: !s.limitless_mode }))}
+              >
+                <InfinityIcon /> <span>Limitless 无限制</span>
+              </button>
+            </div>
+            <div ref={navMenuRef} className="relative sm:hidden">
+              <button
+                type="button"
+                className="icon"
+                title="剧场菜单"
+                aria-label="剧场菜单"
+                aria-expanded={mobileNavOpen}
+                onClick={() => setMobileNavOpen((v) => !v)}
+              >
+                <MoreHorizontal />
+              </button>
+              {mobileNavOpen && (
+                <div className="mobile-stage-menu">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setMobileNavOpen(false);
+                      show("profile");
+                    }}
+                  >
+                    <KeyRound size={15} />
+                    角色档案 &amp; 故事书
+                    {totalLores > 0 && <small className="ml-auto">{unlockedLores}/{totalLores}</small>}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setMobileNavOpen(false);
+                      show("diary");
+                    }}
+                  >
+                    <BookHeart size={15} className={s.diaries.length > 0 ? "text-amber-300" : ""} />
+                    私密手记
+                    <small className="ml-auto">{s.diaries.length} 篇</small>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setMobileNavOpen(false);
+                      open("timelines");
+                    }}
+                  >
+                    <GitBranch size={15} />
+                    切换故事线
+                    <small className="ml-auto">{s.parent_session_id ? "平行分支" : "主线"}</small>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    aria-pressed={s.limitless_mode}
+                    onClick={() => {
+                      setMobileNavOpen(false);
+                      void run(() => update({ limitless_mode: !s.limitless_mode }));
+                    }}
+                  >
+                    <InfinityIcon size={15} />
+                    Limitless 无限制
+                    <small className="ml-auto">{s.limitless_mode ? "已开启" : "💎2/轮"}</small>
+                  </button>
+                  {(isAdmin || !hasLiveModel(settings)) && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setMobileNavOpen(false);
+                        show("settings");
+                      }}
+                    >
+                      <Settings2 size={15} />
+                      {titles.settings}
+                    </button>
+                  )}
+                  {isAdmin && (
+                    <Link href="/admin" onClick={() => setMobileNavOpen(false)}>
+                      <Activity size={15} />
+                      运营后台
+                    </Link>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         </header>
         <div className="stage-body">
@@ -688,6 +887,26 @@ function Player({
                 />
               </aside>
             ))}
+          {scene && (
+            <button
+              type="button"
+              className="scene-actor"
+              title="查看角色档案与故事书"
+              onClick={() => show("profile")}
+            >
+              <div className="scene-portrait-wrap">
+                <Portrait character={c} className="scene-portrait" />
+              </div>
+              <div className="scene-hud">
+                <strong>{c.name}</strong>
+                <span>{s.stage_label || s.current_mood || "剧情演绎中"}</span>
+                <span><Heart size={12} /> {s.affection ?? 0}</span>
+                {totalLores > 0 && (
+                  <span><KeyRound size={12} /> {unlockedLores}/{totalLores}</span>
+                )}
+              </div>
+            </button>
+          )}
           <section className="chat glass">
             <p className="compliance">虚构剧情 · 所有角色均设定为 18 周岁以上成年人 · 平台保留服务运行日志以保障体验</p>
             <details className="summary">
@@ -734,13 +953,7 @@ function Player({
               stop={stop}
               open={open}
               toggle={() => run(() => update({ scene_play_mode: !scene }))}
-              inspire={async () => {
-                let list: Suggestion[] | undefined;
-                await run(async () => {
-                  list = (await api.inspire(s.id)).suggestions;
-                });
-                return list;
-              }}
+              inspire={requestIdeas}
             />
           </section>
         </div>
@@ -833,6 +1046,19 @@ function Player({
           )}
           {panel === "timeskip" && <TimeSkip s={s} busy={busy} onTrigger={checkTime} />}
           {panel === "phone" && phone && <PhoneView phone={phone} />}
+          {panel === "developing" && (
+            <div role="status" className="stack items-center py-6 text-center">
+              <div className="flex size-16 items-center justify-center rounded-2xl border border-violet-300/30 bg-violet-500/15 text-violet-200">
+                {developing === "video" ? <Film size={28} className="motion-safe:animate-pulse" /> : <Camera size={28} className="motion-safe:animate-pulse" />}
+              </div>
+              <p className="text-base font-medium text-violet-100">
+                {developing === "video" ? "✦ 正在定格首帧并送往暗房冲印动态影像…" : "✦ 拍立得相纸正在显影中…"}
+              </p>
+              <small className="max-w-xs leading-relaxed">
+                正在结合当前剧情场景、角色神态与你的主角形象构图，约需 15～40 秒，请稍候。
+              </small>
+            </div>
+          )}
           {panel === "photo" && photo && (
             <div ref={photoFrame}>
               <Photo moment={photo} busy={busy}
@@ -936,6 +1162,30 @@ function Player({
             </div>
           )}
         </Modal>
+      )}
+      {rewindTarget && (
+        <ConfirmModal
+          title="回退剧情轮次"
+          message="回退此轮会删除本轮及之后的对话，并按剩余剧情重建记忆。已收藏的手记与拍立得会保留，确定继续吗？"
+          confirmLabel="确认回退"
+          busy={busy}
+          onConfirm={() => confirmRewind(rewindTarget)}
+          close={() => setRewindTarget(undefined)}
+        />
+      )}
+      {upgradePrompt && (
+        <AuthModal
+          hasAnyUsers={true}
+          smtpConfigured={settings.smtp_configured}
+          defaultMode="register"
+          promptReason={upgradePrompt}
+          close={() => setUpgradePrompt(undefined)}
+          onAuthenticated={() => {
+            setUpgradePrompt(undefined);
+            void syncLegacyBookmarks().catch(() => {});
+            retry();
+          }}
+        />
       )}
       {wallet.dialogs}
     </main>

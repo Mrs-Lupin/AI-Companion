@@ -75,6 +75,37 @@ button:disabled {
   opacity: 0.48;
   cursor: default;
 }
+.chat-choices {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+  scrollbar-width: none;
+}
+.chat-choices::-webkit-scrollbar {
+  display: none;
+}
+.chat-choice {
+  flex: 0 0 auto;
+  max-width: min(320px, 78vw);
+  border-radius: 999px;
+  border: 1px solid #a78bfa33;
+  background: #1c1530b8;
+  padding: 5px 12px;
+  font-size: 12.5px;
+  color: #e9ddff;
+  font-weight: 450;
+}
+.chat-choice:hover:not(:disabled) {
+  border-color: #c4b5fd80;
+  background: #a78bfa24;
+  color: #fff;
+}
+.chat-choice > span:first-child {
+  color: #fcd34d;
+  font-size: 11px;
+  flex-shrink: 0;
+}
 button:not(:disabled):active,
 a:active {
   transform: scale(0.975);
@@ -277,14 +308,21 @@ input[type="checkbox"] {
   fill: #a78bfa47;
 }
 .model {
+  display: inline-flex;
+  align-items: center;
   font-size: 12px;
-  gap: 9px;
+  gap: 8px;
   color: #d3cde1;
   background: #ffffff08;
-  border-color: var(--line);
+  border: 1px solid var(--line);
   border-radius: 30px;
   padding: 7px 12px;
-  margin-left: 24px;
+  margin-left: 16px;
+  white-space: nowrap;
+}
+.model.status-only {
+  pointer-events: none;
+  user-select: none;
 }
 .model i {
   background: #c5a2ff;
@@ -349,6 +387,11 @@ input[type="checkbox"] {
   scrollbar-width: none;
   padding: 4px;
   margin: -4px;
+}
+@media (min-width: 801px) {
+  .feed .filters {
+    flex-wrap: wrap;
+  }
 }
 .feed .filters {
   margin: 19px -4px 22px;
@@ -415,6 +458,30 @@ input[type="checkbox"] {
   --tint: #211334;
   --light: #e2c4ff;
 }
+.poster[data-id="char_xusi"] {
+  --tint: #17182d;
+  --light: #ffd092;
+}
+.poster[data-id="char_linzhixia"] {
+  --tint: #101b33;
+  --light: #c8e6ff;
+}
+.poster[data-id="char_guhuaijin"] {
+  --tint: #211715;
+  --light: #ffe1ac;
+}
+.poster[data-id="char_suwanyin"] {
+  --tint: #2a1119;
+  --light: #ffbdc6;
+}
+.poster[data-id="char_xiewuwang"] {
+  --tint: #12192b;
+  --light: #dfedff;
+}
+.poster[data-id="char_baili"] {
+  --tint: #231126;
+  --light: #ffdaa0;
+}
 .poster:hover {
   border-color: color-mix(in srgb, var(--light) 55%, transparent);
   box-shadow: 0 16px 40px #0402097d;
@@ -452,6 +519,18 @@ input[type="checkbox"] {
     ),
     linear-gradient(180deg, #09051243, transparent 25%);
 }
+.cover-hit {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+}
+.cover-hit:hover {
+  background: transparent !important;
+}
 .poster-top,
 .poster-foot {
   display: flex;
@@ -460,6 +539,8 @@ input[type="checkbox"] {
   gap: 6px;
 }
 .poster-top {
+  position: relative;
+  z-index: 1;
   padding: 17px 18px;
 }
 .poster-top span,
@@ -486,6 +567,7 @@ input[type="checkbox"] {
 }
 .poster-copy {
   position: absolute;
+  z-index: 1;
   inset: auto clamp(18px, 1.65vw, 25px) 21px;
 }
 .poster-copy h2,
@@ -524,14 +606,20 @@ input[type="checkbox"] {
   margin: 12px 0;
 }
 .tags span,
+.tags .tag-pill,
 .pills span {
   font-size: 12px;
   padding: 3px 9px;
   border-radius: 6px;
   line-height: 1.5;
+  font-weight: 500;
   color: var(--light);
   background: color-mix(in srgb, var(--light) 10%, transparent);
   border: 1px solid color-mix(in srgb, var(--light) 13%, transparent);
+}
+.tags .tag-pill:hover {
+  background: color-mix(in srgb, var(--light) 22%, transparent);
+  border-color: color-mix(in srgb, var(--light) 38%, transparent);
 }
 .teaser {
   color: #e2dce5;
@@ -599,6 +687,14 @@ dialog::backdrop {
 .modal-body {
   padding: 22px;
 }
+.modal-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  padding: 14px 22px;
+  background: #1a1528;
+  border-top: 1px solid var(--line);
+}
 .modal > .error {
   position: sticky;
   bottom: 0;
@@ -643,9 +739,19 @@ a.option {
 .drop svg {
   color: var(--violet);
 }
-@media (max-width: 1120px) {
+@media (max-width: 1180px) {
   .wrap {
     width: 94%;
+  }
+  .topbar .primary,
+  .topbar .secondary,
+  .topbar .history {
+    padding-inline: 12px;
+    font-size: 13px;
+  }
+  .model {
+    margin-left: 10px;
+    padding-inline: 10px;
   }
   .poster-copy {
     inset-inline: 15px;
@@ -705,8 +811,12 @@ a.option {
     padding-top: 24px;
   }
   .search {
-    width: 48%;
-    padding-inline: 10px;
+    width: min(215px, 53%);
+    padding-inline: 11px;
+  }
+  .search input[type="search"],
+  .search input[type="search"]:focus {
+    font-size: 16px;
   }
   .heading h1 {
     font-size: 26px;

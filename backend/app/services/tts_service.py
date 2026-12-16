@@ -23,6 +23,12 @@ TAVERN_SPEAKERS = {
     "char_shenqichi": "wumei_yujie",
     "char_peijinxue": "Chinese (Mandarin)_Mature_Woman",
     "char_eve": "Chinese (Mandarin)_Soft_Girl",
+    "char_xusi": "junlang_nanyou",
+    "char_linzhixia": "danya_xuejie",
+    "char_guhuaijin": "male-qn-jingying-jingpin",
+    "char_suwanyin": "female-chengshu-jingpin",
+    "char_xiewuwang": "bingjiao_didi",
+    "char_baili": "qiaopi_mengmei",
 }
 CACHE_SIZE = 256
 SPEAKERS = {
@@ -32,6 +38,12 @@ SPEAKERS = {
     "char_shenqichi": "zh_female_meilinvyou_saturn_bigtts",
     "char_peijinxue": "zh_female_vv_uranus_bigtts",
     "char_eve": "zh_female_xiaohe_uranus_bigtts",
+    "char_xusi": "zh_male_dayi_saturn_bigtts",
+    "char_linzhixia": "zh_female_vv_uranus_bigtts",
+    "char_guhuaijin": "zh_male_m191_uranus_bigtts",
+    "char_suwanyin": "zh_female_meilinvyou_saturn_bigtts",
+    "char_xiewuwang": "zh_male_taocheng_uranus_bigtts",
+    "char_baili": "zh_female_xiaohe_uranus_bigtts",
 }
 VOICE_PROFILES = {
     "char_luchenzhou": ("低沉禁欲、磁性克制的上位者男低音，尾音稳而有压迫感", -6, -3),
@@ -40,6 +52,12 @@ VOICE_PROFILES = {
     "char_shenqichi": ("慵懒矜贵、微哑性感的豪门御姐低音，语调从容松弛带掌控感", -6, -3),
     "char_peijinxue": ("清冷凛冽如碎玉落冰的镇北女帅声线，平时克制锋利", -4, -1),
     "char_eve": ("空灵柔和、近耳轻语般的仿生歌姬声线，带细腻脆弱呼吸感", -7, -4),
+    "char_xusi": ("摇滚主唱演出后微哑的青年嗓，抢拍嘴硬，叫到对方名字时忽然收轻", 3, 1),
+    "char_linzhixia": ("清澈冷静的学姐声线，数字咬字准确，关心的话说得轻而快", -2, -3),
+    "char_guhuaijin": ("旧上海银行家文雅圆润的男中音，称呼郑重，问句前留半拍笑意", -5, -2),
+    "char_suwanyin": ("沪上歌女带磁性的丝绒女中音，尾字有曲调，动情时换气微颤", -3, -2),
+    "char_xiewuwang": ("清寒疏离的剑尊声线，字间留白，痛意压在极低的尾音里", -9, -4),
+    "char_baili": ("金瞳掌柜含笑的柔亮女声，懒懒拖长称呼，讨价时俏皮上扬", 1, -2),
 }
 DELIVERY_MODES = (
     ("whisper", re.compile(r"耳廓|耳畔|耳边|贴近|俯身|凑近|压低|低语|耳语|气音|气息|呼吸灼热|呼吸凌乱|喉结|沙哑|低哑|呢喃|轻声"),
@@ -67,7 +85,8 @@ FEMALE = re.compile(
 
 def is_female(character):
     if character["id"] in SPEAKERS:
-        return character["id"] in ("char_shenqichi", "char_peijinxue", "char_eve")
+        return character["id"] in ("char_shenqichi", "char_peijinxue", "char_eve",
+                                   "char_linzhixia", "char_suwanyin", "char_baili")
     tags = character.get("tags") or []
     descriptions = (character.get(k) or "" for k in ("description", "personality", "synopsis"))
     return any("女" in tag or FEMALE.search(tag) for tag in tags) or any(map(FEMALE.search, descriptions))

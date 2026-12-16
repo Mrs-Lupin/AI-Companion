@@ -56,7 +56,8 @@ def pricing_sheet(is_vip=False):
 def enrich_public_user(row):
     public = {k: row[k] for k in ("id", "username", "display_name", "role", "created_at",
                                   "email", "email_verified", "is_disabled", "last_active_at")}
-    return dict(public, credits=int(row["credits"] if row.get("credits") is not None else SIGNUP_BONUS),
+    return dict(public, is_guest=bool(row.get("is_guest")),
+                credits=int(row["credits"] if row.get("credits") is not None else SIGNUP_BONUS),
                 vip_expires_at=row.get("vip_expires_at"), is_vip=is_vip_active(row.get("vip_expires_at")),
                 checked_in_today=row.get("last_checkin_date") == today_shanghai())
 

@@ -53,12 +53,29 @@ class PublicUser(BaseModel):
     email: str | None
     email_verified: bool
     is_disabled: bool
+    is_guest: bool = False
     last_active_at: str | None
     id: str
     username: str
     display_name: str
     role: Literal["admin", "user"]
     created_at: str
+
+
+class ProfilePatch(Request):
+    display_name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)] | None = None
+    current_password: Annotated[str, StringConstraints(strip_whitespace=False, min_length=1, max_length=128)] | None = None
+    new_password: Annotated[str, StringConstraints(strip_whitespace=False, min_length=6, max_length=128)] | None = None
+
+
+class CharacterPatch(Request):
+    name: Label | None = None
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)] | None = None
+    category: Label | None = None
+    tags: list[Annotated[Label, Field(max_length=40)]] | None = Field(None, max_length=10)
+    tagline: Annotated[str, StringConstraints(strip_whitespace=True, max_length=300)] | None = None
+    synopsis: Text | None = None
+    first_message: Text | None = None
 
 
 class AuthResponse(BaseModel):
@@ -83,6 +100,8 @@ class SettingsPatch(Request):
     public_base_url: Text | None = None
     public_rp_model: Label | None = None
     public_utility_model: Label | None = None
+    public_image_model: Label | None = None
+    public_video_model: Label | None = None
     smtp_host: str | None = Field(None, max_length=255)
     smtp_port: int | None = Field(None, ge=1, le=65535)
     smtp_user: str | None = Field(None, max_length=255)
@@ -136,6 +155,8 @@ class PublicSettings(BaseModel):
     public_base_url: str
     public_rp_model: str
     public_utility_model: str
+    public_image_model: str
+    public_video_model: str
     smtp_host: str
     smtp_port: int
     smtp_user: str
@@ -222,6 +243,11 @@ class Swipe(Request):
         if self.active_index is None and self.edited_content is None:
             raise ValueError("Provide active_index or edited_content")
         return self
+
+
+class AdminClearAlertsResponse(BaseModel):
+    ok: bool
+    deleted: int
 
 
 class AdminUserPatch(Request):

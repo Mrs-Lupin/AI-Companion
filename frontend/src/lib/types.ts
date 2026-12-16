@@ -15,6 +15,7 @@ export interface User {
   email: string | null;
   email_verified: boolean;
   is_disabled: boolean;
+  is_guest?: boolean;
   last_active_at: string | null;
   id: string;
   username: string;
@@ -56,6 +57,8 @@ export interface Settings {
   public_base_url: string;
   public_rp_model: string;
   public_utility_model: string;
+  public_image_model: string;
+  public_video_model: string;
   smtp_host: string;
   smtp_port: number;
   smtp_user: string;
@@ -137,7 +140,11 @@ export interface Lore extends Clue {
 export interface Profile extends Character {
   first_message: string;
   lorebook: Lore[];
+  compiled_live?: boolean;
 }
+export type CharacterPatch = Partial<
+  Pick<Profile, "name" | "title" | "category" | "tags" | "tagline" | "synopsis" | "first_message">
+>;
 export interface Persona {
   id: string;
   name: string;

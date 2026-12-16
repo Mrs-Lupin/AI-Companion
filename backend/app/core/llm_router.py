@@ -1,7 +1,8 @@
 """OpenAI-compatible RP channels, structured utilities, and a local story engine."""
+import asyncio
 import json
 import re
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from time import perf_counter
 
 import httpx
@@ -21,12 +22,54 @@ REFUSAL = re.compile(
     r"(?:提供|协助|继续|生成|满足|参与|帮助|完成|回答|描写|创作|执行))", re.I)
 PROVIDER_ERRORS = (httpx.HTTPError, httpx.InvalidURL, ValueError, KeyError, IndexError, TypeError, AttributeError)
 
+_http_pools: dict[tuple[int, str], tuple[asyncio.AbstractEventLoop, httpx.AsyncClient]] = {}
+
+
+async def close_http_pools():
+    loop = asyncio.get_running_loop()
+    for key, (owner, client) in list(_http_pools.items()):
+        if owner is loop:
+            _http_pools.pop(key)
+            await client.aclose()
+
+
+async def _strip_provider_cookies(request: httpx.Request):
+    # A pooled transport serves different users and credentials.
+    request.headers.pop("cookie", None)
+
+
+class _ScopedClient:
+    def __init__(self, client: httpx.AsyncClient, headers: dict[str, str], timeout: httpx.Timeout):
+        self._client = client
+        self._headers = headers
+        self._timeout = timeout
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    def _merge_headers(self, extra: dict[str, str] | None) -> dict[str, str]:
+        return {**self._headers, **(extra or {})}
+
+    async def post(self, url: str, **kwargs):
+        kwargs["headers"] = self._merge_headers(kwargs.get("headers"))
+        kwargs.setdefault("timeout", self._timeout)
+        return await self._client.post(url, **kwargs)
+
+    def stream(self, method: str, url: str, **kwargs):
+        kwargs["headers"] = self._merge_headers(kwargs.get("headers"))
+        kwargs.setdefault("timeout", self._timeout)
+        return self._client.stream(method, url, **kwargs)
+
 
 def refusal(text):
     return bool(REFUSAL.match(text.lstrip(' \r\n\t*"#“')))
 
 
 THINK_END = re.compile(r"</think>", re.I)
+THINKING_LABEL = "角色正在酝酿神态与台词…"
 CONTENT_END = re.compile(r"</content>", re.I)
 WRAPPER_END = re.compile(r"</content>(?=\s*(?:$|<(?:state|choices)\b))", re.I)
 
@@ -61,6 +104,37 @@ def clean_model_output(raw: str, *, streaming: bool = False) -> tuple[str, bool]
     # State and choices may follow the closing wrapper. Keep them for parse_choices.
     text = WRAPPER_END.sub("", text)
     return text.rstrip(), pending
+
+
+def _parse_json_object(raw: str) -> dict:
+    cleaned, _ = clean_model_output(raw)
+    cleaned = cleaned.strip()
+    candidates = [cleaned]
+    if fence := re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.I | re.S):
+        candidates.append(fence.group(1))
+    start, end = cleaned.find("{"), cleaned.rfind("}")
+    if 0 <= start < end:
+        candidates.append(cleaned[start:end + 1])
+
+    candidates = list(dict.fromkeys(candidates))
+    for candidate in candidates:
+        try:
+            obj = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            return obj
+
+    # Only repair diary-style responses after exhausting valid structured JSON.
+    for candidate in candidates:
+        if match := re.fullmatch(r'\{\s*"content"\s*:\s*"(.*)"\s*\}', candidate, re.S):
+            repaired = re.sub(r'(?<!\\)"', r'\"', match.group(1))
+            repaired = re.sub(r'\r?\n', r'\\n', repaired)
+            try:
+                return json.loads('{"content":"' + repaired + '"}')
+            except json.JSONDecodeError:
+                continue
+    raise ValueError("expected json object")
 
 
 def _stream_prose(suffix: str) -> tuple[str, bool]:
@@ -132,6 +206,30 @@ BEATS = {
         ["伊芙屈指弹了弹杯沿，冰球慢悠悠地转了半圈。", "烟紫的发梢掠过耳后，她把一声抽气藏进笑里。", "她指尖轻点，半透明的读数从两人之间退开。"],
         ["亲爱的，要套医生的话，得另外开单哦。", "要是有段旋律你也觉得耳熟，肯陪我听完吗？", "我今天想早点打烊。陪我去看一眼海，好不好？"],
         ["心跳可比嘴诚实。要不要听听刚才那段回放？", "有点疼。借我靠十秒，计时器归你管？", "今晚我请客。还记得咱们第一杯喝的什么吗？"]),
+    "char_xusi": (
+        ["许肆踩住滚远的拨片，偏过头去遮住耳尖。", "他屈指敲了三拍，笑着等第四下。", "他关了伴奏，清清嗓子。"],
+        ["听歌行，采访免谈。想点哪首？", "我写的第二段，你真没听过？", "以后散场能一起走吗？"],
+        ["你先别笑，我哪儿又唱错了？", "空了两年的拍子，愿意帮我补上吗？", "我喜欢你。这回没躲在歌词里，听清了？"]),
+    "char_linzhixia": (
+        ["林知夏把红笔别回领口。", "她垂眼看表，忘了按停。", "她在观测簿上画下两颗紧挨的星。"],
+        ["根据呢？不能光凭猜测。", "如果我有私心，你会怪我吗？", "今晚余下的时间，算约会好不好？"],
+        ["先暖手。问题按顺序问。", "我也会算错。你能给个准信吗？", "下次看星星，我能牵你的手吗？"]),
+    "char_guhuaijin": (
+        ["顾怀瑾挪开酒杯，笑着让出半步。", "他垂眸拂过那枚缺了扣子的袖口。", "他将掌心朝上，郑重欠身。"],
+        ["这笔账，阁下想从何处算起？", "若我也在戏里动了真心呢？", "不借旁人的名义，我能再约你一次么？"],
+        ["这里人多，借一步说话？", "三年前那天，你可还记得？", "明早送花来，晚香玉可好？"]),
+    "char_suwanyin": (
+        ["苏晚音用指尖接住一瓣落红。", "她哼了半句小调，声音轻轻打颤。", "她抹去唇上的胭脂，长长舒了口气。"],
+        ["客人，这句算点曲还是盘问？", "要是那晚我也等过你呢？", "再叫声晚音吧，叫给我一个人听。"],
+        ["听完一曲再问，成么？", "我若唱走了调，你还回头吗？", "这回咱们一道走，你挑个去处？"]),
+    "char_xiewuwang": (
+        ["谢无妄敛起长袖，腕间红光未散。", "他将指上的银线慢慢绕开。", "他俯下身，任白发落在你手边。"],
+        ["此地风寒。可还站得稳？", "那一掌，你可曾恨我？", "山下梅花开了，与我同去么？"],
+        ["门规之外，你还想问什么？", "若是我错了呢？", "往后只唤无妄，可好？"]),
+    "char_baili": (
+        ["白璃懒懒拨响最后一颗算珠。", "她眨眨金瞳，把一团白绒往裙后藏。", "她挑起红穗，放在你手心。"],
+        ["问价免费。客官看上什么了？", "若我才是欠债那个呢？", "铺子打烊了，陪我回家吧？"],
+        ["且慢，容我翻翻账。", "百年的利钱，拿什么还你好呢？", "我想听你叫白璃，省了掌柜二字如何？"]),
 }
 
 
@@ -217,10 +315,12 @@ class SmartDramaFallback:
         return render("\n\n".join(parts), character, persona)
 
 
-def model_options(model):
+def model_options(model: str) -> dict:
     options = {"model": model}
     if model.lower().startswith("deepseek-v4"):
         options["reasoning_effort"] = "minimal"
+    elif re.search(r"(?:^|/)grok-4", model, re.I):
+        options["reasoning_effort"] = "low"
     return options
 
 
@@ -252,8 +352,9 @@ class LLMRouter:
         self.content = ""
         self.state = None
         self.choices = []
+        self.on_thinking = None
 
-    def _client(self, base_url: str | None = None, api_key: str | None = None):
+    def _client(self, base_url: str | None = None, api_key: str | None = None, *, timeout: float = 90.0):
         url = self.config.base_url if base_url is None else base_url
         if api_key is None:
             if url.rstrip("/") != self.config.base_url.rstrip("/"):
@@ -262,9 +363,24 @@ class LLMRouter:
         headers = {"Authorization": "Bearer " + api_key}
         if self.session_id:
             headers["X-Session-Id"] = self.session_id
-        return httpx.AsyncClient(base_url=url.rstrip("/") + "/",
-                                 headers=headers,
-                                 timeout=httpx.Timeout(45, connect=8))
+        url = url.strip().rstrip("/") + "/"
+        request_timeout = httpx.Timeout(timeout, connect=10.0)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return httpx.AsyncClient(base_url=url, headers=headers, timeout=request_timeout)
+
+        for key, (owner, _) in list(_http_pools.items()):
+            if owner.is_closed():
+                _http_pools.pop(key, None)
+        key = (id(loop), url)
+        if key not in _http_pools:
+            _http_pools[key] = (loop, httpx.AsyncClient(
+                base_url=url, timeout=httpx.Timeout(90.0, connect=10.0),
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=120.0),
+                event_hooks={"request": [_strip_provider_cookies]},
+            ))
+        return _ScopedClient(_http_pools[key][1], headers, request_timeout)
 
     async def ping(self):
         async with self._client() as client:
@@ -293,40 +409,52 @@ class LLMRouter:
 
         record_event(self.config, **self.context, provider_url=url, model=model, status=status,
                      kind="utility" if utility and self.kind == "rp_turn" else self.kind,
-                     ttft_ms=first or (elapsed if status == "ok" else 0), latency_ms=elapsed,
+                     ttft_ms=first if first is not None else 0, latency_ms=elapsed,
                      prompt_tokens=tokens("prompt_tokens", prompt_tokens),
                      completion_tokens=tokens("completion_tokens", estimate_tokens(raw) if isinstance(raw, str) else 0),
                      limitless_mode=limitless, error_detail=error)
 
-    async def json_completion(self, instruction, data, *, strict=False):
+    async def json_completion(self, instruction, data, *, strict=False, timeout: float = 65.0,
+                              max_tokens: int | None = None, fast_only: bool = False):
         if not self.config.api_key:
             return None
-        for model in dict.fromkeys([self.config.utility_fast_model, self.config.rp_standard_model]):
+        fast = self.config.utility_fast_model.strip()
+        standard = self.config.rp_standard_model.strip()
+        candidates = [fast or standard]
+        if standard and standard != candidates[0]:
+            candidates.append(standard)
+        for model in candidates:
             started = perf_counter()
             self.usage, raw, prompt_tokens = {}, "", 0
             try:
                 messages = [{"role": "system", "content": instruction},
                             {"role": "user", "content": json.dumps(data, ensure_ascii=False)}]
                 prompt_tokens = estimate_tokens(messages)
-                async with self._client() as client:
-                    res = await client.post("chat/completions", json={
-                        **model_options(model), "response_format": {"type": "json_object"}, "messages": messages})
+                payload = {**model_options(model), "response_format": {"type": "json_object"}, "messages": messages}
+                if max_tokens is not None:
+                    payload["max_tokens"] = max_tokens
+                async with self._client(timeout=timeout) as client:
+                    res = await client.post("chat/completions", json=payload)
                     res.raise_for_status()
                     body = res.json()
                     self.usage = body.get("usage")
-                    raw = body["choices"][0]["message"]["content"]
-                    cleaned, _ = clean_model_output(raw)
-                    fence = re.fullmatch(r'```(?:json)?\s*(.*?)\s*```', cleaned, re.I | re.S)
-                    obj = json.loads(fence[1] if fence else cleaned)
-                    if not isinstance(obj, dict):
-                        raise ValueError("expected object")
+                    raw = body["choices"][0]["message"]["content"] or ""
+                    obj = _parse_json_object(raw)
                 self._record(self.config.base_url, model, "ok", started, prompt_tokens, raw, utility=True)
                 return obj
             except PROVIDER_ERRORS as exc:
+                fatal = strict and isinstance(exc, (httpx.HTTPError, httpx.InvalidURL, UnicodeEncodeError))
+                # Fast UI actions only switch models for transient provider failures.
+                transient = isinstance(exc, httpx.TimeoutException) or (
+                    isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {429, 500, 502, 503, 504}
+                )
+                if model != candidates[-1] and (transient if fast_only else not fatal):
+                    continue
                 self._record(self.config.base_url, model, "error", started, prompt_tokens, raw,
                              error=provider_reason(exc), utility=True)
-                if strict and isinstance(exc, (httpx.HTTPError, httpx.InvalidURL, UnicodeEncodeError)):
+                if fatal:
                     raise provider_failure(exc) from exc
+                break
         return None
 
     async def _tokens(self, model, messages, stream, angle, *, base_url, api_key):
@@ -346,11 +474,19 @@ class LLMRouter:
             async with client.stream("POST", "chat/completions", json=body) as res:
                 res.raise_for_status()
                 finished = False
-                async for line in res.aiter_lines():
+                awaiting_first_delta = True
+                lines = res.aiter_lines()
+                async for line in lines:
                     if not line.startswith("data:"):
                         continue
                     data = line[5:].strip()
                     if data == "[DONE]":
+                        # httpcore can reuse HTTP/1.1 only after reading the final HTTP chunk.
+                        # Never hold up a completed turn if the provider leaves SSE open.
+                        with suppress(TimeoutError, httpx.HTTPError):
+                            async with asyncio.timeout(0.1):
+                                async for _ in lines:
+                                    pass
                         return
                     frame = json.loads(data)
                     if frame.get("error"):
@@ -367,11 +503,18 @@ class LLMRouter:
                             raise ValueError("provider stream error")
                         finished = finished or bool(finish)
                         if delta.get("content"):
+                            awaiting_first_delta = False
                             yield delta["content"]
+                        elif awaiting_first_delta and delta.get("reasoning_content"):
+                            awaiting_first_delta = False
+                            if self.on_thinking:
+                                self.on_thinking()
+                            yield None  # Signal immediately without exposing reasoning or counting it as prose.
                 if not finished:
                     raise httpx.ReadError("provider stream closed before completion")
 
-    async def generate(self, messages, offline, choices, *, limitless=False, angle=0, stream=False):
+    async def generate(self, messages, offline, choices, *, limitless=False, angle=0, stream=False,
+                       emit_thinking_status: bool = False):
         self.choices = choices
         prompt_tokens = estimate_tokens(messages)
         channels = resolve_channels(self.config, limitless)
@@ -385,6 +528,7 @@ class LLMRouter:
                 yield offline[i:i + 24]
             return
 
+        show_thinking = stream and emit_thinking_status
         for idx, (base_url, api_key, model) in enumerate(channels):
             started, first, self.usage = perf_counter(), None, {}
             raw, sent, in_tail = "", 0, False
@@ -393,7 +537,12 @@ class LLMRouter:
             try:
                 async with aclosing(self._tokens(model, messages, stream, angle, base_url=base_url, api_key=api_key)) as tokens:
                     async for token in tokens:
-                        if first is None:
+                        if token is None:
+                            if show_thinking and not sent:
+                                show_thinking = False
+                                yield {"_status": THINKING_LABEL}
+                            continue
+                        if stream and first is None:
                             first = round((perf_counter() - started) * 1000)
                         raw += token
                         received += len(token)
@@ -401,6 +550,9 @@ class LLMRouter:
                             raise ValueError("oversize model response")
                         if not sent:
                             cleaned, pending = _strip_model_prefix(raw, stream)
+                            if show_thinking and raw.lstrip()[:7].lower() == "<think>":
+                                show_thinking = False
+                                yield {"_status": THINKING_LABEL}
                             if pending:
                                 continue
                             if refusal(cleaned[:36]):

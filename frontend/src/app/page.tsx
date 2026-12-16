@@ -1,4 +1,5 @@
 "use client";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -8,9 +9,13 @@ import {
   Building2,
   Castle,
   Cpu,
+  Feather,
   Flame,
+  Moon,
+  Music,
   Eye,
   Trash2,
+  PencilLine,
   History,
   KeyRound,
   LayoutGrid,
@@ -28,8 +33,17 @@ import {
 import { useWallet } from "@/components/WalletModal";
 import { api, walletDirty, ApiError, authToken, playUrl, reason, syncLegacyBookmarks, watchAccount } from "@/lib/api";
 import type { AuthState, Character, Profile, SessionRow, Settings } from "@/lib/types";
-import { HistoryList, Loading, Logo, Modal, Portrait } from "@/components/UI";
-import { AuthModal, PreviewModal, Compiler, Importer, OfflineBanner, SettingsForm } from "@/components/Creator";
+import { ConfirmModal, HistoryList, Loading, Logo, Modal, Portrait } from "@/components/UI";
+import {
+  AccountModal,
+  AuthModal,
+  CharacterEditorModal,
+  PreviewModal,
+  Compiler,
+  Importer,
+  OfflineBanner,
+  SettingsForm,
+} from "@/components/Creator";
 
 const teasers: Record<string, string> = {
   char_luchenzhou: "晚宴上，继妹戴着他的钻戒。没人知道，另一枚刻着你名字的粉钻，他改了七次尺寸。",
@@ -38,6 +52,12 @@ const teasers: Record<string, string> = {
   char_shenqichi: "她举牌以十倍天价截胡你抵押的旧怀表。没人知道，两年来你卖不出去的每一幅废片，买主都是她。",
   char_peijinxue: "她执绣春刀审你谋逆死罪。红烛阴影下，盖满她朱砂私印的假死路引正悄悄滑出袖口。",
   char_eve: "她晃着威士忌按秒收你的脑机手术费，耳后那根严禁私接的主神经线，却在替你硬扛致命反噬。",
+  char_xusi: "停电后，全场都在找失温海岸的主唱。你在旧琴房找到他，也找到了用离别天数命名的母带。",
+  char_linzhixia: "她说看流星雨不务正业，却为你留了三年的观测台。今夜，她把命名申请上圈红的「朋友」交给你改。",
+  char_guhuaijin: "百乐门外搜捕正紧，他请你临时扮一晚新婚夫妻。戒匣里的两份婚书却早在三年前就盖了真印。",
+  char_suwanyin: "两年前死在码头的歌女，趁隧道熄灯塞给你一张船票。她临时改的歌词，门外竟有人跟着唱。",
+  char_xiewuwang: "山下刚为他大义灭亲立碑，你就在寒潭睁开了眼。那根牵动仙尊心跳的红绳，活结偏偏留在你手里。",
+  char_baili: "你押十年阳寿查一张空合照，金瞳掌柜却当面撕了契书。铜镜里消失的六个人，都在求你别放她走。",
 };
 const genres: Record<string, typeof BookOpen> = {
   全部: LayoutGrid,
@@ -45,6 +65,10 @@ const genres: Record<string, typeof BookOpen> = {
   奇幻军校: Castle,
   赛博废土: Cpu,
   古风权谋: Swords,
+  校园青春: Music,
+  民国谍影: Feather,
+  东方仙侠: Moon,
+  怪谈悬疑: Flame,
   我的收藏: Bookmark,
 };
 const titles = {
@@ -67,21 +91,34 @@ function previewCover(c: Character) {
   if (c.cover_video_url && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) return c.id;
 }
 
+let cachedDiscovery: Discovery | undefined;
+
 async function loadDiscovery(): Promise<Discovery> {
   const [auth, cards, settings] = await Promise.all([api.authMe(), api.characters(), api.settings()]);
-  if (!auth.authenticated) return { auth, cards, settings, rows: [], marks: [] };
+  if (!auth.authenticated) {
+    const result = { auth, cards, settings, rows: [], marks: [] };
+    cachedDiscovery = result;
+    return result;
+  }
 
   const [rows, bookmarks] = await Promise.all([api.sessions(), api.bookmarks()]);
   const marks = await syncLegacyBookmarks(cards, bookmarks.character_ids);
-  return { auth, cards, settings, rows, marks };
+  const result = { auth, cards, settings, rows, marks };
+  cachedDiscovery = result;
+  return result;
 }
 
 export default function Discover() {
   const router = useRouter();
-  const [data, setData] = useState<Discovery>();
+  const [data, setData] = useState<Discovery | undefined>(() => cachedDiscovery);
   const [hovered, setHovered] = useState<string>();
   const [focused, setFocused] = useState<string>();
   const [preview, setPreview] = useState<Profile>();
+  const [editingCard, setEditingCard] = useState<Profile>();
+  const [deletingCard, setDeletingCard] = useState<Character>();
+  const [accountOpen, setAccountOpen] = useState(false);
+  const [authMode, setAuthMode] = useState<"login" | "register">("login");
+  const [authReason, setAuthReason] = useState<string>();
   const [panel, setPanel] = useState<Panel | "auth">();
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -89,12 +126,30 @@ export default function Discover() {
   const [search, setSearch] = useState("");
   const afterLogin = useRef<Action | undefined>(undefined);
   const auth = data?.auth;
+  const isAdmin = auth?.user?.role === "admin";
+  const isGuest = Boolean(auth?.user?.is_guest);
   const settings = data?.settings;
   const hasLiveModel = Boolean(settings?.has_api_key || settings?.has_public_api_key || settings?.has_limitless_api_key);
   const wallet = useWallet(auth?.user);
   const marks = data?.marks ?? [];
 
+  function updateData(updater: Discovery | undefined | ((old: Discovery | undefined) => Discovery | undefined)) {
+    setData((old) => {
+      const next = typeof updater === "function" ? updater(old) : updater;
+      cachedDiscovery = next;
+      return next;
+    });
+  }
+
   useEffect(watchAccount, []);
+  useEffect(() => {
+    const onGuestUpgrade = (e: Event) => {
+      const detail = (e as CustomEvent<{ message?: string }>).detail;
+      openAuth("register", detail?.message || "注册正式账号即可永久保存试玩存档，并获赠 80 灵感水晶！");
+    };
+    window.addEventListener("velvet:guest-upgrade", onGuestUpgrade);
+    return () => window.removeEventListener("velvet:guest-upgrade", onGuestUpgrade);
+  }, []);
   const renderingCover = data?.cards.filter((c) => c.cover_video_status === "running").map((c) => c.id).join(",");
   useEffect(() => {
     if (!renderingCover) return;
@@ -103,7 +158,7 @@ export default function Discover() {
       api.characters().then((cards) => {
         if (stale) return;
         if (cards.some((c) => c.cover_video_status === "failed" && renderingCover.split(",").includes(c.id))) walletDirty();
-        setData((old) => old && { ...old, cards });
+        updateData((old) => old && { ...old, cards });
       }).catch(() => {});
     }, 6000);
     return () => {
@@ -115,7 +170,7 @@ export default function Discover() {
     let disposed = false;
     loadDiscovery()
       .then((current) => {
-        if (!disposed) setData(current);
+        if (!disposed) updateData(current);
       })
       .catch((e) => {
         if (!disposed) setError(reason(e));
@@ -125,7 +180,7 @@ export default function Discover() {
       api
         .settings()
         .then((settings) => {
-          if (!disposed && token === authToken.get()) setData((old) => old && { ...old, settings });
+          if (!disposed && token === authToken.get()) updateData((old) => old && { ...old, settings });
         })
         .catch(() => {});
     };
@@ -136,34 +191,54 @@ export default function Discover() {
     };
   }, []);
 
-  function requireAuth(action?: Action) {
+  function openAuth(mode: "login" | "register" = "login", prompt?: string, action?: Action) {
+    afterLogin.current = action;
+    setAuthMode(mode);
+    setAuthReason(prompt);
+    setPanel("auth");
+  }
+
+  function requireAuth(action?: Action, prompt?: string) {
     if (data?.auth.authenticated) {
       action?.(data);
       return;
     }
-    afterLogin.current = action;
-    setPanel("auth");
+    openAuth("login", prompt, action);
   }
+
+  function requireFullAccount(action?: Action, prompt?: string) {
+    if (data?.auth.authenticated && !data.auth.user?.is_guest) {
+      action?.(data);
+      return;
+    }
+    openAuth(
+      "register",
+      prompt || (isGuest ? "当前为免费试玩访客，注册正式账号即可解锁此功能并领取 80 灵感水晶！" : "注册或登录正式账号即可使用创作与导入功能（新用户赠 80 水晶）。"),
+      action,
+    );
+  }
+
   async function authenticated() {
     const current = await loadDiscovery();
     if (!current.auth.authenticated) throw new Error("登录已失效，请重试。");
-    setData(current);
+    updateData(current);
     const action = afterLogin.current;
     show();
     action?.(current);
   }
   async function logout() {
-    setData(undefined);
+    updateData(undefined);
     setCategory("全部");
     setSearch("");
     try {
       await api.logout();
     } finally {
-      setData(await loadDiscovery());
+      updateData(await loadDiscovery());
     }
   }
   function show(next?: Panel) {
     setError("");
+    setAuthReason(undefined);
     afterLogin.current = undefined;
     setPanel(next);
   }
@@ -177,10 +252,10 @@ export default function Discover() {
       if (wallet.handle(e)) setError("");
       else if (e instanceof ApiError && e.status === 401) {
         // Discard stale private data before re-authentication.
-        setData(undefined);
-        setPanel("auth");
+        updateData(undefined);
+        openAuth("login");
         try {
-          setData(await loadDiscovery());
+          updateData(await loadDiscovery());
         } catch (refreshError) {
           show();
           setError(reason(refreshError));
@@ -196,68 +271,94 @@ export default function Discover() {
     const session = await api.create(cid);
     router.push(playUrl(session.id));
   }
-  function removeCard(c: Character) {
-    if (!confirm("确定删除「" + c.name + "」及其所有故事线、对话和相册记录？此操作无法撤销。")) return;
+  function confirmDeleteCard(c: Character) {
+    setDeletingCard(undefined);
     void run(async () => {
       await api.deleteCharacter(c.id);
       const current = await loadDiscovery();
-      setData(current);
+      updateData(current);
       if (category === c.category && !current.cards.some((card) => card.category === category)) setCategory("全部");
     }, "delete");
+  }
+  function openEditor(c: Character) {
+    void run(async () => {
+      setEditingCard(await api.previewCharacter(c.id));
+    }, "edit-" + c.id);
+  }
+  function openPreview(cid: string) {
+    void run(async () => setPreview(await api.previewCharacter(cid)), "preview-" + cid);
   }
   function mark(id: string) {
     const remove = marks.includes(id);
     requireAuth(() =>
       run(async () => {
         const result = await (remove ? api.removeBookmark(id) : api.addBookmark(id));
-        setData((old) => old && { ...old, marks: result.character_ids });
+        updateData((old) => old && { ...old, marks: result.character_ids });
       }, "bookmark"),
     );
   }
   function play(id: string) {
-    requireAuth((current) => {
-      const row = current.rows.find((r) => r.character_id === id);
+    if (data?.auth.authenticated) {
+      const row = data.rows.find((r) => r.character_id === id);
       if (row) router.push(playUrl(row.id));
       else void run(() => enter(id), id);
-    });
+      return;
+    }
+    // Unauthenticated visitors enter immediately with a 3-turn free guest trial.
+    void run(async () => {
+      await api.guestLogin();
+      cachedDiscovery = undefined;
+      await enter(id);
+    }, id);
   }
   const categories = new Set(data?.cards.map((c) => c.category));
   categories.delete("全部");
   categories.delete("我的收藏");
   const tabs = ["全部", ...categories, "我的收藏"];
+  const query = search.trim().toLowerCase();
   const visible = data?.cards.filter(
     (c) =>
       (category === "全部" || (category === "我的收藏" ? marks.includes(c.id) : category === c.category)) &&
-      [c.name, c.title, c.category, ...c.tags]
-        .join(" ")
-        .toLowerCase()
-        .includes(search.trim().toLowerCase()),
+      (!query ||
+        [c.name, c.title, c.category, teasers[c.id] || "", c.tagline, c.synopsis, ...c.tags]
+          .join(" ")
+          .toLowerCase()
+          .includes(query)),
   );
   const creator = { busy: !!busy, run, enter };
   return (
     <div className="discover">
       <header className="topbar">
-        <div className="wrap flex flex-wrap items-center gap-y-2 max-[1080px]:py-3">
+        <div className="wrap flex flex-wrap items-center gap-y-2 max-[980px]:py-3">
           <Logo />
-          <button
-            className="model max-[550px]:hidden!"
-            disabled={!data || !!busy}
-            onClick={() => requireAuth(() => show("settings"))}
-            title="模型与图像 API 设置"
-          >
-            <i className={hasLiveModel ? "live" : ""} />
-            {!data ? "连接中" : hasLiveModel ? "大模型已配置" : "离线演示"}
-            <Settings2 size={15} />
-          </button>
-          <nav className="ml-auto flex items-center gap-3 max-[1080px]:order-last max-[1080px]:w-full max-[1080px]:justify-end">
+          {isAdmin || !hasLiveModel ? (
             <button
-              className="icon mr-auto flex-none! min-[551px]:hidden!"
-              aria-label="模型与图像 API 设置"
+              className="model max-[550px]:hidden!"
               disabled={!data || !!busy}
               onClick={() => requireAuth(() => show("settings"))}
+              title="模型与图像 API 设置"
             >
-              <Settings2 />
+              <i className={hasLiveModel ? "live" : ""} />
+              {!data ? "连接中" : hasLiveModel ? "大模型已配置" : "离线演示"}
+              <Settings2 size={15} />
             </button>
+          ) : (
+            <span className="model status-only max-[640px]:hidden!" title="云端剧情与生图模型在线">
+              <i className="live" />
+              大模型在线
+            </span>
+          )}
+          <nav className="ml-auto flex items-center gap-2.5 max-[980px]:order-last max-[980px]:w-full max-[980px]:justify-end">
+            {(isAdmin || !hasLiveModel) && (
+              <button
+                className="icon mr-auto flex-none! min-[551px]:hidden!"
+                aria-label="模型与图像 API 设置"
+                disabled={!data || !!busy}
+                onClick={() => requireAuth(() => show("settings"))}
+              >
+                <Settings2 />
+              </button>
+            )}
             <button
               className="history"
               title="最近入戏"
@@ -271,49 +372,66 @@ export default function Discover() {
               className="secondary"
               title="导入酒馆卡 (PNG/JSON)"
               disabled={!data || !!busy}
-              onClick={() => requireAuth(() => show("import"))}
+              onClick={() => requireFullAccount(() => show("import"))}
             >
               <Upload className="max-[375px]:hidden!" />
               导入酒馆卡<span className="format"> (PNG/JSON)</span>
             </button>
             <button
               className="primary"
+              title="一句话生成角色与 8 条暗线（消耗 3 水晶）"
               disabled={!data || !!busy}
-              onClick={() => requireAuth(() => show("compile"))}
+              onClick={() => requireFullAccount(() => show("compile"))}
             >
               <WandSparkles className="max-[375px]:hidden!" /> AI 编剧工坊
             </button>
           </nav>
-          <div className="ml-4 flex min-w-0 items-center gap-2 max-[1080px]:ml-auto">
-            {auth?.user ? (
+          <div className="ml-3 flex min-w-0 items-center gap-2 max-[980px]:ml-auto">
+            {auth?.user && !isGuest ? (
               <>
                 {wallet.badge}
-                <span className="flex max-sm:hidden! items-center gap-1.5 rounded-full border border-violet-300/20 bg-violet-400/10 px-3 py-2 text-xs text-violet-100">
+                <button
+                  type="button"
+                  title="修改昵称或登录密码"
+                  onClick={() => setAccountOpen(true)}
+                  className="flex max-sm:hidden! items-center gap-1.5 rounded-full! border-violet-300/25! bg-violet-400/10 px-3 py-2 text-xs text-violet-100 hover:bg-violet-400/20!"
+                >
                   <UserRound size={15} />
-                  <span className="max-w-24 truncate max-sm:max-w-14" title={auth.user.display_name}>
+                  <span className="max-w-24 truncate max-sm:max-w-14">
                     {auth.user.display_name}
                   </span>
                   {auth.user.role === "admin" && <span className="text-amber-200">管理员</span>}
-                </span>
+                </button>
                 {auth.user.role === "admin" && (
-                  <a href="/admin" aria-label="运营后台" title="运营后台"
+                  <Link href="/admin" aria-label="运营后台" title="运营后台"
                     className="secondary rounded-full! border-amber-300/35! bg-amber-400/10! px-3! text-xs text-amber-100">
                     <Activity size={15} /> <span className="max-xl:hidden">运营后台</span>
-                  </a>
+                  </Link>
                 )}
                 <button
-                  className="gap-1! px-1 py-2 text-xs text-zinc-300"
+                  className="gap-1! px-1.5 py-2 text-xs text-zinc-300"
                   disabled={!!busy}
                   onClick={() => run(logout, "logout")}
                 >
                   <LogOut size={15} /> 退出
                 </button>
               </>
+            ) : isGuest ? (
+              <>
+                {wallet.badge}
+                <button
+                  className="secondary rounded-full! px-3! text-xs"
+                  disabled={!!busy}
+                  onClick={() => openAuth("register", "注册正式账号即可永久保存试玩存档，并获赠 80 灵感水晶！")}
+                >
+                  <UserRound size={15} /> 登录 / 注册
+                </button>
+              </>
             ) : (
               <button
                 className="secondary rounded-full! px-3! text-sm"
                 disabled={!data || !!busy}
-                onClick={() => requireAuth()}
+                onClick={() => openAuth("login")}
               >
                 <UserRound size={16} /> 登录 / 注册
               </button>
@@ -408,6 +526,14 @@ export default function Discover() {
                   if (!e.currentTarget.contains(e.relatedTarget)) setFocused(undefined);
                 }}>
                 <Portrait character={c} className="cover" animated={hovered === c.id || focused === c.id} />
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  aria-hidden="true"
+                  className="cover-hit"
+                  disabled={!!busy}
+                  onClick={() => openPreview(c.id)}
+                />
                 <div className="poster-top">
                   <span className="min-w-0">
                     <BookOpen size={15} /> <b className="truncate font-medium">{c.category || "开放长篇"}</b>
@@ -415,15 +541,26 @@ export default function Discover() {
                   <button
                     className="ml-auto shrink-0 gap-1 rounded-full! px-2 py-2 text-xs"
                     disabled={!!busy}
-                    onClick={() => run(async () => setPreview(await api.previewCharacter(c.id)), "preview-" + c.id)}
+                    onClick={() => openPreview(c.id)}
                   >
                     {busy === "preview-" + c.id ? <Loading /> : <Eye size={15} />} 预览序幕
                   </button>
                   {c.is_owner && !c.is_builtin && (
-                    <button className="icon" title="删除角色" aria-label={"删除角色 " + c.name}
-                      disabled={!!busy} onClick={() => removeCard(c)}>
-                      <Trash2 size={16} />
-                    </button>
+                    <>
+                      <button
+                        className="icon"
+                        title="编辑角色与立绘"
+                        aria-label={"编辑角色 " + c.name}
+                        disabled={!!busy}
+                        onClick={() => openEditor(c)}
+                      >
+                        {busy === "edit-" + c.id ? <Loading /> : <PencilLine size={15} />}
+                      </button>
+                      <button className="icon" title="删除角色" aria-label={"删除角色 " + c.name}
+                        disabled={!!busy} onClick={() => setDeletingCard(c)}>
+                        <Trash2 size={16} />
+                      </button>
+                    </>
                   )}
                   <button
                     className="icon"
@@ -443,12 +580,20 @@ export default function Discover() {
                       {c.hot_score}
                     </span>
                   </div>
-                  <p className="chapter truncate">{c.title}</p>
+                  {c.title && c.title.trim() !== c.name.trim() && (
+                    <p className="chapter truncate">{c.title}</p>
+                  )}
                   <div className="tags">
                     {c.tags.slice(0, 3).map((tag, i) => (
-                      <span key={i} className="truncate">
+                      <button
+                        type="button"
+                        key={i}
+                        className="tag-pill truncate"
+                        title={"按标签筛选：" + tag}
+                        onClick={() => setSearch(tag)}
+                      >
                         {tag}
-                      </span>
+                      </button>
                     ))}
                   </div>
                   <p className="teaser line-clamp-2">{teasers[c.id] || c.tagline || c.synopsis}</p>
@@ -460,7 +605,7 @@ export default function Discover() {
                         : c.lorebook_count + " 条故事书线索"}
                     </span>
                     <button className="rose" disabled={!!busy} onClick={() => play(c.id)}>
-                      {row ? "继续入戏" : "立即入戏"}
+                      {row ? "继续入戏" : !auth?.authenticated ? "免费入戏" : "立即入戏"}
                       {busy === c.id ? <Loading /> : <ArrowRight />}
                     </button>
                   </div>
@@ -477,9 +622,44 @@ export default function Discover() {
             play(preview.id);
           }} />
       )}
+      {editingCard && (
+        <CharacterEditorModal
+          character={editingCard}
+          close={() => setEditingCard(undefined)}
+          onSaved={(updated) => {
+            updateData((old) =>
+              old && {
+                ...old,
+                cards: old.cards.map((item) => (item.id === updated.id ? { ...item, ...updated } : item)),
+              },
+            );
+          }}
+        />
+      )}
+      {deletingCard && (
+        <ConfirmModal
+          title={"删除角色 · " + deletingCard.name}
+          message={"确定删除「" + deletingCard.name + "」及其所有故事线、对话和相册记录？此操作无法撤销。"}
+          busy={busy === "delete"}
+          onConfirm={() => confirmDeleteCard(deletingCard)}
+          close={() => setDeletingCard(undefined)}
+        />
+      )}
+      {accountOpen && auth?.user && !isGuest && (
+        <AccountModal
+          user={auth.user}
+          close={() => setAccountOpen(false)}
+          onUpdated={(user) => {
+            updateData((old) => old && { ...old, auth: { ...old.auth, user } });
+          }}
+        />
+      )}
       {data && panel === "auth" && (
         <AuthModal
           hasAnyUsers={data.auth.has_any_users}
+          smtpConfigured={data.settings.smtp_configured}
+          defaultMode={authMode}
+          promptReason={authReason}
           close={() => show()}
           onAuthenticated={authenticated}
         />
@@ -494,7 +674,7 @@ export default function Discover() {
               settings={data.settings}
               isAdmin={auth?.user?.role === "admin"}
               saved={(settings) => {
-                setData({ ...data, settings });
+                updateData({ ...data, settings });
                 show();
               }}
             />
@@ -503,7 +683,7 @@ export default function Discover() {
             <HistoryList rows={data.rows} onDelete={(sid) => run(async () => {
               await api.deleteSession(sid);
               const rows = await api.sessions();
-              setData((old) => old && { ...old, rows });
+              updateData((old) => old && { ...old, rows });
             })} />
           )}
         </Modal>

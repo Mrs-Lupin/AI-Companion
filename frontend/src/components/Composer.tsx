@@ -1,6 +1,7 @@
 import { useState, useRef, useLayoutEffect, useEffect } from "react";
 import {
   Lightbulb,
+  RefreshCw,
   Brain,
   Clock,
   ContactRound,
@@ -24,15 +25,15 @@ import { active } from "@/lib/types";
 import { Loading } from "./UI";
 
 const features = [
-  ["phone", "小手机", Smartphone],
-  ["snap", "拍立得", Camera],
-  ["video", "动态影像", Film],
-  ["branch", "如果", GitBranch],
-  ["diary", "私密手记", BookHeart],
-  ["album", "回忆相册", Images],
-  ["memory", "记忆档案", Brain],
-  ["timeskip", "时光流逝", Clock],
-  ["fresh", "开启新局", RotateCcw],
+  ["phone", "小手机", Smartphone, ""],
+  ["snap", "拍立得", Camera, "💎5"],
+  ["video", "动态影像", Film, "💎20"],
+  ["branch", "如果", GitBranch, "💎1"],
+  ["diary", "私密手记", BookHeart, ""],
+  ["album", "回忆相册", Images, ""],
+  ["memory", "记忆档案", Brain, ""],
+  ["timeskip", "时光流逝", Clock, "💎1"],
+  ["fresh", "开启新局", RotateCcw, ""],
 ] as const;
 export type Tool = (typeof features)[number][0] | "persona" | "pins";
 interface Props {
@@ -42,17 +43,32 @@ interface Props {
   stop: () => void;
   open: (name: Tool) => void;
   toggle: () => void;
-  inspire: () => Promise<Suggestion[] | undefined>;
+  inspire: (refresh?: boolean) => Promise<Suggestion[] | undefined>;
   send: (content: string) => Promise<boolean>;
 }
 export function Composer({ s, busy, pending, stop, open, toggle, inspire, send }: Props) {
   const [more, setMore] = useState(false);
-  const [ideas, setIdeas] = useState<Suggestion[]>([]);
+  const [batch, setBatch] = useState<{ turn: string; ideas: Suggestion[]; inspiring: boolean }>();
   const [input, setInput] = useState("");
   const textarea = useRef<HTMLTextAreaElement>(null);
   const footer = useRef<HTMLElement>(null);
   const scene = s.scene_play_mode;
-  const choices = active(s.messages.at(-1)!).choices;
+  const last = s.messages.at(-1)!;
+  const choices = active(last).choices;
+  const turn = last.id + ":" + last.active_index;
+  if (batch && batch.turn !== turn) setBatch(undefined);
+  const ideas = batch?.ideas ?? [];
+  const inspiring = batch?.inspiring ?? false;
+  function dismissIdeas() {
+    setBatch(undefined);
+  }
+  async function loadIdeas(refresh: boolean) {
+    const request = { turn, ideas, inspiring: true };
+    setBatch(request);
+    const next = await inspire(refresh);
+    // A late refresh must not reopen a dismissed popup or overwrite a new turn.
+    setBatch((current) => current === request ? { turn, ideas: next ?? ideas, inspiring: false } : current);
+  }
   useLayoutEffect(() => {
     const el = textarea.current!;
     el.style.height = "auto";
@@ -62,13 +78,13 @@ export function Composer({ s, busy, pending, stop, open, toggle, inspire, send }
     function outside(e: PointerEvent) {
       if (!footer.current?.contains(e.target as Node)) {
         setMore(false);
-        setIdeas([]);
+        dismissIdeas();
       }
     }
     function escape(e: KeyboardEvent) {
       if (e.key === "Escape") {
         setMore(false);
-        setIdeas([]);
+        dismissIdeas();
       }
     }
     document.addEventListener("pointerdown", outside);
@@ -79,12 +95,13 @@ export function Composer({ s, busy, pending, stop, open, toggle, inspire, send }
     };
   }, []);
   async function submit(content: string, custom = false) {
-    if (busy || !content.trim()) return;
+    const trimmed = content.trim();
+    if (busy || !trimmed) return;
     setMore(false);
-    setIdeas([]);
-    const ok = await send(content.trim());
-    if (ok && custom) setInput("");
-    if (!ok && !custom && !input) setInput((draft) => draft || content);
+    dismissIdeas();
+    if (custom) setInput("");
+    const ok = await send(trimmed);
+    if (!ok) setInput((draft) => draft || trimmed);
     textarea.current?.focus();
   }
   return (
@@ -95,6 +112,23 @@ export function Composer({ s, busy, pending, stop, open, toggle, inspire, send }
             <button className="option" key={i} disabled={busy} onClick={() => submit(choice)}>
               <b>0{i + 1}</b>
               {choice}
+            </button>
+          ))}
+        </div>
+      )}
+      {!scene && !pending && !input.trim() && choices.length > 0 && (
+        <div className="chat-choices" aria-label="剧情推进选项">
+          {choices.map((choice, i) => (
+            <button
+              type="button"
+              className="chat-choice"
+              key={i}
+              disabled={busy}
+              title={choice}
+              onClick={() => submit(choice)}
+            >
+              <span>✦</span>
+              <span className="truncate">{choice}</span>
             </button>
           ))}
         </div>
@@ -125,14 +159,16 @@ export function Composer({ s, busy, pending, stop, open, toggle, inspire, send }
         <button
           className="icon bulb"
           title="接戏灵感"
-          disabled={busy}
+          disabled={busy || pending || inspiring}
+          aria-busy={inspiring}
           aria-expanded={!!ideas.length}
-          onClick={async () => {
+          onClick={() => {
             setMore(false);
-            setIdeas(ideas.length ? [] : (await inspire()) || []);
+            if (ideas.length) dismissIdeas();
+            else void loadIdeas(false);
           }}
         >
-          <Lightbulb />
+          {inspiring ? <Loading /> : <Lightbulb />}
         </button>
         <div className="input">
           <textarea
@@ -159,7 +195,7 @@ export function Composer({ s, busy, pending, stop, open, toggle, inspire, send }
             aria-expanded={more}
             disabled={busy}
             onClick={() => {
-              setIdeas([]);
+              dismissIdeas();
               setMore(!more);
             }}
           >
@@ -178,7 +214,7 @@ export function Composer({ s, busy, pending, stop, open, toggle, inspire, send }
       </div>
       {more && (
         <div className="more pop">
-          {features.map(([id, label, Icon]) => (
+          {features.map(([id, label, Icon, cost]) => (
             <button
               key={id}
               onClick={() => {
@@ -187,7 +223,8 @@ export function Composer({ s, busy, pending, stop, open, toggle, inspire, send }
               }}
             >
               <Icon />
-              {label}
+              <span>{label}</span>
+              {cost && <small className="cost-tag">{cost}</small>}
             </button>
           ))}
         </div>
@@ -196,7 +233,10 @@ export function Composer({ s, busy, pending, stop, open, toggle, inspire, send }
         <div className="ideas pop stack">
           <h3>
             接戏灵感
-            <button className="icon ml-auto" title="关闭灵感" onClick={() => setIdeas([])}>
+            <button className="ml-auto gap-1 px-2 py-1 text-xs" disabled={inspiring} onClick={() => void loadIdeas(true)}>
+              <RefreshCw size={14} className={inspiring ? "animate-spin" : ""} /> 换一批
+            </button>
+            <button className="icon" title="关闭灵感" onClick={dismissIdeas}>
               <X />
             </button>
           </h3>
@@ -206,7 +246,7 @@ export function Composer({ s, busy, pending, stop, open, toggle, inspire, send }
               key={i.style}
               onClick={() => {
                 setInput(i.content);
-                setIdeas([]);
+                dismissIdeas();
                 textarea.current?.focus();
               }}
             >

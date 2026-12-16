@@ -1,27 +1,37 @@
 import { useState, useEffect, useRef } from "react";
-import { UploadCloud, WandSparkles, Settings2, Check, Cable, Unplug, ChevronDown } from "lucide-react";
+import { UploadCloud, WandSparkles, Settings2, Check, Cable, Unplug, ChevronDown, ImagePlus } from "lucide-react";
 import { api, reason } from "@/lib/api";
 import type { Profile, Settings, SettingsPatch, SettingsTestResponse, User } from "@/lib/types";
 import { parseProse } from "./Story";
-import { Modal, savePortrait } from "./UI";
+import { Modal, Portrait, savePortrait } from "./UI";
 
 export function AuthModal({
   hasAnyUsers,
+  smtpConfigured,
+  defaultMode,
+  promptReason,
   close,
   onAuthenticated,
 }: {
   hasAnyUsers: boolean;
+  smtpConfigured?: boolean;
+  defaultMode?: "login" | "register";
+  promptReason?: string;
   close: () => void;
   onAuthenticated: (user: User) => void | Promise<void>;
 }) {
-  const [mode, setMode] = useState<"login" | "code" | "register">(hasAnyUsers ? "login" : "register");
+  const showCodeTab = smtpConfigured !== false;
+  const initialMode = !hasAnyUsers ? "register" : (defaultMode ?? "login");
+  const [mode, setMode] = useState<"login" | "code" | "register">(initialMode);
+  const activeMode = !showCodeTab && mode === "code" ? "login" : mode;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const registering = mode === "register";
-  const byCode = mode === "code";
+  const registering = activeMode === "register";
+  const byCode = activeMode === "code";
   const [email, setEmail] = useState("");
   const [code, setCode] = useState("");
   const [notice, setNotice] = useState("");
+  const [noticeTone, setNoticeTone] = useState<"info" | "warn">("info");
   const [remaining, setRemaining] = useState(0);
   const address = useRef<HTMLInputElement>(null);
 
@@ -39,14 +49,18 @@ export function AuthModal({
     setCode("");
     try {
       const res = await api.sendEmailCode(email.trim());
-      setRemaining(60);
       if (res.dev_code) {
+        setRemaining(60);
         setCode(res.dev_code);
+        setNoticeTone("info");
         setNotice("本地免发信预览验证码：" + res.dev_code);
+      } else if (res.delivery === "smtp") {
+        setRemaining(60);
+        setNoticeTone("info");
+        setNotice("验证码已发送，10 分钟内有效。请检查收件箱和垃圾邮件。");
       } else {
-        setNotice(res.delivery === "smtp"
-          ? "验证码已发送，10 分钟内有效。请检查收件箱和垃圾邮件。"
-          : "站点尚未配置邮件服务，请使用密码登录或联系管理员配置 SMTP。");
+        setNoticeTone("warn");
+        setNotice("站点尚未配置邮件服务，请切换至密码登录或注册新账号。");
       }
     } catch (e) {
       setError(reason(e));
@@ -79,6 +93,10 @@ export function AuthModal({
     }
   }
 
+  const tabs = showCodeTab
+    ? (["login", "code", "register"] as const)
+    : (["login", "register"] as const);
+
   return (
     <Modal title="Velvet 账号" close={close} busy={busy} error={error}>
       <form
@@ -88,19 +106,30 @@ export function AuthModal({
         }}
       >
         <fieldset disabled={busy} className="stack min-w-0">
-          <div className="grid grid-cols-3 gap-1 rounded-xl bg-black/20 p-1">
-            {(["login", "code", "register"] as const).map((tab) => (
+          {promptReason && (
+            <p className="rounded-xl border border-violet-300/30 bg-violet-500/15 p-3 text-sm leading-relaxed text-violet-100">
+              {promptReason}
+            </p>
+          )}
+          <div className={`grid ${showCodeTab ? "grid-cols-3" : "grid-cols-2"} gap-1 rounded-xl bg-black/30 p-1`}>
+            {tabs.map((tab) => (
               <button
                 key={tab}
                 type="button"
-                aria-pressed={tab === mode}
-                className="py-2 text-sm max-sm:text-xs text-zinc-400 aria-pressed:bg-violet-500/25 aria-pressed:text-violet-100"
+                aria-pressed={tab === activeMode}
+                className="rounded-lg! border-transparent! bg-transparent py-2 text-sm max-sm:text-xs text-zinc-400 hover:bg-white/5! aria-pressed:border-violet-400/35! aria-pressed:bg-violet-500/30! aria-pressed:text-violet-50"
                 onClick={() => {
                   setMode(tab);
                   setError("");
                 }}
               >
-                {tab === "login" ? "密码登录" : tab === "code" ? "邮箱验证码" : "注册新账号"}
+                {tab === "login"
+                  ? "密码登录"
+                  : tab === "code"
+                    ? "邮箱验证码"
+                    : hasAnyUsers
+                      ? "注册领 80 水晶"
+                      : "注册新账号"}
               </button>
             ))}
           </div>
@@ -142,7 +171,18 @@ export function AuthModal({
                   {remaining ? remaining + " 秒后重发" : "获取验证码"}
                 </button>
               </div>
-              {notice && <p role="status" className="rounded-xl bg-violet-500/15 px-3 py-2 text-sm text-violet-100">{notice}</p>}
+              {notice && (
+                <p
+                  role="status"
+                  className={
+                    noticeTone === "warn"
+                      ? "rounded-xl border border-amber-300/30 bg-amber-400/10 px-3 py-2 text-sm text-amber-100"
+                      : "rounded-xl bg-violet-500/15 px-3 py-2 text-sm text-violet-100"
+                  }
+                >
+                  {notice}
+                </p>
+              )}
               <small>首次使用的邮箱将在验证后自动注册。</small>
             </>
           )}
@@ -160,7 +200,7 @@ export function AuthModal({
           {!byCode && <label>
             密码
             <input
-              key={mode}
+              key={activeMode}
               type="password"
               name="password"
               required
@@ -170,7 +210,233 @@ export function AuthModal({
               placeholder="至少 6 个字符"
             />
           </label>}
-          <button className="primary">{registering ? "注册并登录" : byCode ? "免密登录" : "登录"}</button>
+          <button className="primary">
+            {registering ? (hasAnyUsers ? "注册并领取 80 水晶" : "注册并登录") : byCode ? "免密登录" : "登录"}
+          </button>
+        </fieldset>
+      </form>
+    </Modal>
+  );
+}
+
+export function AccountModal({
+  user,
+  close,
+  onUpdated,
+}: {
+  user: User;
+  close: () => void;
+  onUpdated: (user: User) => void;
+}) {
+  const [displayName, setDisplayName] = useState(user.display_name);
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function submit() {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const patch: { display_name?: string; current_password?: string; new_password?: string } = {};
+      if (displayName.trim() && displayName.trim() !== user.display_name) {
+        patch.display_name = displayName.trim();
+      }
+      if (newPassword) {
+        patch.current_password = currentPassword;
+        patch.new_password = newPassword;
+      }
+      if (!Object.keys(patch).length) {
+        close();
+        return;
+      }
+      const updatedUser = await api.updateProfile(patch);
+      onUpdated(updatedUser);
+      close();
+    } catch (e) {
+      setError(reason(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal title="个人资料与账号安全" close={close} busy={busy} error={error}>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submit();
+        }}
+      >
+        <fieldset disabled={busy} className="stack min-w-0">
+          <div className="rounded-xl border border-white/10 bg-white/5 px-3.5 py-2.5 text-xs text-zinc-300">
+            用户名：<b className="text-violet-100">{user.username}</b>
+            {user.email ? ` · 邮箱：${user.email}` : ""}
+          </div>
+          <label>
+            显示昵称
+            <input
+              required
+              maxLength={60}
+              value={displayName}
+              onChange={(e) => setDisplayName(e.target.value)}
+              placeholder="展示在个人栏的昵称"
+            />
+          </label>
+          <details className="rounded-xl border border-white/10 px-3.5 py-2.5">
+            <summary className="flex! w-full justify-between! py-1 text-xs text-violet-200">
+              修改登录密码（选填）
+              <ChevronDown size={15} />
+            </summary>
+            <div className="stack pt-3">
+              <label>
+                当前密码
+                <input
+                  type="password"
+                  autoComplete="current-password"
+                  maxLength={128}
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
+                  placeholder="修改密码时必填"
+                />
+              </label>
+              <label>
+                新密码
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  minLength={6}
+                  maxLength={128}
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="至少 6 个字符，留空则不修改"
+                />
+              </label>
+            </div>
+          </details>
+          <button className="primary" disabled={!displayName.trim() || (Boolean(newPassword) && !currentPassword)}>
+            <Check /> 保存资料
+          </button>
+        </fieldset>
+      </form>
+    </Modal>
+  );
+}
+
+export function CharacterEditorModal({
+  character: c,
+  close,
+  onSaved,
+}: {
+  character: Profile;
+  close: () => void;
+  onSaved: (updated: Profile) => void;
+}) {
+  const [name, setName] = useState(c.name);
+  const [title, setTitle] = useState(c.title === c.name ? "" : c.title);
+  const [category, setCategory] = useState(c.category);
+  const [tags, setTags] = useState(c.tags.join(" "));
+  const [tagline, setTagline] = useState(c.tagline);
+  const [synopsis, setSynopsis] = useState(c.synopsis);
+  const [firstMessage, setFirstMessage] = useState(c.first_message);
+  const [avatarFile, setAvatarFile] = useState<File>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function submit() {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      if (avatarFile) {
+        await api.uploadCharacterAvatar(c.id, avatarFile);
+      }
+      const parsedTags = tags
+        .split(/[\s,，、/]+/)
+        .map((t) => t.trim())
+        .filter(Boolean)
+        .slice(0, 8);
+      const updated = await api.patchCharacter(c.id, {
+        name: name.trim(),
+        title: title.trim() || name.trim(),
+        category: category.trim() || "开放长篇",
+        tags: parsedTags,
+        tagline: tagline.trim(),
+        synopsis: synopsis.trim(),
+        first_message: firstMessage.trim(),
+      });
+      onSaved(updated);
+      close();
+    } catch (e) {
+      setError(reason(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal title={"编辑角色 · " + c.name} close={close} busy={busy} error={error}>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submit();
+        }}
+      >
+        <fieldset disabled={busy} className="stack min-w-0">
+          <div className="flex items-center gap-3 rounded-xl border border-white/10 bg-white/5 p-3">
+            <div className="relative size-14 shrink-0 overflow-hidden rounded-xl border border-white/20">
+              <Portrait character={c} className="size-full object-cover" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-sm font-medium">{avatarFile ? avatarFile.name : "角色立绘封面"}</p>
+              <small>支持 PNG / JPG / WebP，最大 8 MiB</small>
+            </div>
+            <label className="secondary w-auto! shrink-0 cursor-pointer px-3! py-1.5! text-xs">
+              <ImagePlus size={15} /> 更换立绘
+              <input
+                type="file"
+                className="sr-only"
+                accept=".png,.jpg,.jpeg,.webp"
+                onChange={(e) => setAvatarFile(e.target.files?.[0])}
+              />
+            </label>
+          </div>
+          <div className="grid grid-cols-2 gap-3 max-sm:grid-cols-1">
+            <label>
+              角色姓名
+              <input required maxLength={120} value={name} onChange={(e) => setName(e.target.value)} />
+            </label>
+            <label>
+              篇章副标题
+              <input maxLength={200} value={title} onChange={(e) => setTitle(e.target.value)} placeholder="例如：雨夜急诊、旧日回响" />
+            </label>
+          </div>
+          <div className="grid grid-cols-2 gap-3 max-sm:grid-cols-1">
+            <label>
+              题材分类
+              <input maxLength={120} value={category} onChange={(e) => setCategory(e.target.value)} placeholder="如：都市豪门、奇幻军校" />
+            </label>
+            <label>
+              标签（空格或逗号分隔）
+              <input maxLength={200} value={tags} onChange={(e) => setTags(e.target.value)} placeholder="如：宿命重逢 极限拉扯" />
+            </label>
+          </div>
+          <label>
+            海报钩子（一句话卖点）
+            <input maxLength={300} value={tagline} onChange={(e) => setTagline(e.target.value)} placeholder="展示在探索页卡片底部的简短悬念" />
+          </label>
+          <label>
+            背景简介
+            <textarea rows={3} maxLength={4000} value={synopsis} onChange={(e) => setSynopsis(e.target.value)} />
+          </label>
+          <label>
+            序幕开场白（可用 ⸻ 分幕）
+            <textarea required rows={6} maxLength={8000} value={firstMessage} onChange={(e) => setFirstMessage(e.target.value)} />
+          </label>
+          <button className="primary" disabled={!name.trim() || !firstMessage.trim()}>
+            <Check /> 保存角色修改
+          </button>
         </fieldset>
       </form>
     </Modal>
@@ -184,9 +450,17 @@ export function PreviewModal({ character: c, close, play }: {
 }) {
   const opening = c.first_message.replaceAll("{{user}}", "你").replaceAll("{{char}}", () => c.name);
   return (
-    <Modal title={"预览序幕 · " + c.name} close={close}>
+    <Modal
+      title={"预览序幕 · " + c.name}
+      close={close}
+      footer={
+        <button className="primary w-full" onClick={play}>
+          立即入戏
+        </button>
+      }
+    >
       <div className="stack">
-        <h3>{c.title}</h3>
+        {c.title && c.title !== c.name && <h3>{c.title}</h3>}
         <div className="flex flex-wrap gap-2">
           {c.tags.map((tag, i) => (
             <span className="rounded-full bg-violet-400/15 px-3 py-1 text-xs text-violet-100" key={i}>{tag}</span>
@@ -202,11 +476,12 @@ export function PreviewModal({ character: c, close, play }: {
               : <p key={j} className="text-sm text-zinc-300">{text}</p>)}
           </section>
         ))}
-        <button className="primary" onClick={play}>立即入戏</button>
       </div>
     </Modal>
   );
 }
+
+const COMPILER_DRAFT_KEY = "velvet-compiler-draft";
 
 const examples = [
   "他来参加我的婚礼，却带着十年后我写给他的求救信。",
@@ -219,19 +494,45 @@ type Props = {
   enter: (id: string) => Promise<void>;
 };
 export function Compiler({ busy, run, enter }: Props) {
-  const [hook, setHook] = useState("");
+  const [draft, setDraft] = useState(() => {
+    try {
+      const saved = sessionStorage.getItem(COMPILER_DRAFT_KEY);
+      if (saved) return JSON.parse(saved) as { hook?: string; name?: string; category?: string };
+    } catch {}
+    return {};
+  });
+  const hook = draft.hook ?? "";
+  const name = draft.name ?? "";
+  const category = draft.category ?? "";
+
+  function updateDraft(patch: { hook?: string; name?: string; category?: string }) {
+    const next = { hook, name, category, ...patch };
+    setDraft(next);
+    try {
+      sessionStorage.setItem(COMPILER_DRAFT_KEY, JSON.stringify(next));
+    } catch {}
+  }
+
   return (
     <form
       className="stack"
       onSubmit={(e) => {
         e.preventDefault();
-        const form = new FormData(e.currentTarget);
         run(async () => {
           const c = await api.compile({
             hook: hook.trim(),
-            name: String(form.get("name")).trim() || undefined,
-            category: String(form.get("category")).trim() || undefined,
+            name: name.trim() || undefined,
+            category: category.trim() || undefined,
           });
+          try {
+            sessionStorage.removeItem(COMPILER_DRAFT_KEY);
+            if (c.compiled_live === false) {
+              sessionStorage.setItem(
+                "velvet-notice",
+                "大模型编剧响应超时，已为你载入应急剧本框架，可返回探索页点击「编辑角色」自由调整。",
+              );
+            }
+          } catch {}
           await enter(c.id);
         });
       }}
@@ -241,7 +542,7 @@ export function Compiler({ busy, run, enter }: Props) {
         <textarea
           required
           value={hook}
-          onChange={(e) => setHook(e.target.value)}
+          onChange={(e) => updateDraft({ hook: e.target.value })}
           rows={4}
           maxLength={600}
           placeholder="谁在什么场合，说了一句不该说的话？"
@@ -250,21 +551,38 @@ export function Compiler({ busy, run, enter }: Props) {
       <div className="flex gap-3">
         <label>
           角色名
-          <input name="name" maxLength={120} placeholder="选填" />
+          <input
+            name="name"
+            value={name}
+            onChange={(e) => updateDraft({ name: e.target.value })}
+            maxLength={120}
+            placeholder="选填"
+          />
         </label>
         <label>
           题材
-          <input name="category" maxLength={120} placeholder="选填" />
+          <input
+            name="category"
+            value={category}
+            onChange={(e) => updateDraft({ category: e.target.value })}
+            maxLength={120}
+            placeholder="选填"
+          />
         </label>
       </div>
       <p className="muted">试试这些开场</p>
       {examples.map((text) => (
-        <button type="button" key={text} className="option" onClick={() => setHook(text)}>
+        <button type="button" key={text} className="option" onClick={() => updateDraft({ hook: text })}>
           {text}
         </button>
       ))}
+      {busy && (
+        <p role="status" className="rounded-xl border border-violet-300/25 bg-violet-500/10 px-3 py-2 text-xs leading-relaxed text-violet-100">
+          ✦ 正在构思三幕开场与 8 条人物暗线（约 10–25 秒），角色立绘将在入戏后自动后台绘制…
+        </p>
+      )}
       <button className="primary" disabled={busy || !hook.trim()}>
-        <WandSparkles /> {busy ? "正在编写故事开场…" : "生成故事开场与 8 条暗线，立即入戏"}
+        <WandSparkles /> {busy ? "正在编写故事开场…" : "生成故事开场与 8 条暗线，立即入戏 · 💎 3"}
       </button>
     </form>
   );
@@ -441,6 +759,8 @@ export function SettingsForm({
     public_base_url: s.public_base_url,
     public_rp_model: s.public_rp_model,
     public_utility_model: s.public_utility_model,
+    public_image_model: s.public_image_model,
+    public_video_model: s.public_video_model,
     base_url: s.base_url,
     limitless_base_url: s.limitless_base_url,
     embedding_model: s.embedding_model,
@@ -519,7 +839,7 @@ export function SettingsForm({
     setFields({ ...fields, ...values });
     setResult(undefined);
   }
-  function field(name: keyof ProviderFields, label: string) {
+  function field(name: keyof ProviderFields, label: string, list?: string) {
     const url = name.endsWith("url");
     return (
       <label>
@@ -529,7 +849,7 @@ export function SettingsForm({
           placeholder={name === "limitless_base_url" ? "留空则共用主对话 Base URL" : undefined}
           name={name}
           type={url ? "url" : "text"}
-          list={name === "image_model" ? "models" : name === "video_model" ? "video-models" : undefined}
+          list={list}
           maxLength={url ? 8000 : 120}
           value={fields[name]}
           onChange={(e) => update({ [name]: e.target.value })}
@@ -698,15 +1018,42 @@ export function SettingsForm({
             <small>自动模式下，配置公网密钥后，内网不可达时会将剧情、辅助请求和朗读台词发送到公网网关。</small>
             <button type="button" className="secondary" onClick={() => update({
               public_base_url: "https://deepseektavern.com/v1",
-              public_rp_model: "deepseek-tavern-v2-pro-low-pure",
-              public_utility_model: "deepseek-v4-flash",
+              public_rp_model: "deepseek-v4-pro",
+              public_utility_model: "gemini-3.5-flash-lite",
+              public_image_model: "nano-banana-2.1",
+              public_video_model: "gk-video-3.5",
             })}>
               填入 DeepSeek Tavern 公网预设
             </button>
             {field("public_base_url", "公网 Base URL")}
             {secret("public")}
-            {field("public_rp_model", "公网主剧情模型")}
-            {field("public_utility_model", "公网快速辅助模型")}
+            {field("public_rp_model", "公网主剧情模型", "public-rp-models")}
+            <datalist id="public-rp-models">
+              <option value="deepseek-v4-pro" />
+              <option value="deepseek-tavern-v2-pro-low-pure" />
+              <option value="glm-tavern-pro-v2-beta" />
+              <option value="claude-fable-5-1-low" />
+            </datalist>
+            {field("public_utility_model", "公网快速辅助模型", "public-utility-models")}
+            <datalist id="public-utility-models">
+              <option value="gemini-3.1-flash-lite" />
+              <option value="gemini-3.5-flash-lite" />
+              <option value="gemini-3.8-flash" />
+              <option value="deepseek-v4-flash" />
+            </datalist>
+            <small>使用 DeepSeek Tavern 生成拍立得或视频时，会将场景描述和可用的角色立绘或首帧图发送到公网网关。</small>
+            {field("public_image_model", "公网拍立得生图模型", "public-image-models")}
+            <datalist id="public-image-models">
+              <option value="nano-banana-2.1" />
+              <option value="nano-banana-3" />
+              <option value="minimax-h3-image" />
+              <option value="gpt-image-2.6-sunburst" />
+            </datalist>
+            {field("public_video_model", "公网动态视频模型", "public-video-models")}
+            <datalist id="public-video-models">
+              <option value="gk-video-3.5" />
+              <option value="minimax-h3" />
+            </datalist>
             <button type="button" className="secondary" disabled={clearPublic} onClick={() => test("public")}>
               <Cable /> {testing === "public" ? "测试中…" : "测试公网通道"}
             </button>
@@ -755,13 +1102,13 @@ export function SettingsForm({
           <div className="stack pt-3">
             {field("image_base_url", "图像 Base URL")}
             {secret("image")}
-            {field("image_model", "图像模型")}
+            {field("image_model", "图像模型", "models")}
             <datalist id="models">
               <option value="gemini-3.1-flash-image-preview" />
               <option value="black-forest-labs/FLUX.1-Kontext-dev" />
               <option value="black-forest-labs/FLUX.1-schnell" />
             </datalist>
-            {field("video_model", "视频模型")}
+            {field("video_model", "视频模型", "video-models")}
             <datalist id="video-models">
               <option value="doubao-seedance-2-5" />
               <option value="doubao-seedance-2-0-fast" />
@@ -774,7 +1121,7 @@ export function SettingsForm({
                 onChange={(e) => setVideoAudio(e.target.checked)} />
               生成视频环境音
             </label>
-            <small>动态影像使用 AI Gateway（/yz），优先使用图像密钥，也可共用对话密钥。</small>
+            <small>内网动态影像使用 AI Gateway（/yz），优先使用图像密钥，也可共用对话密钥。</small>
           </div>
         </details>
         <details>

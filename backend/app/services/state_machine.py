@@ -10,21 +10,29 @@ OUTFIT_CHANGES = {
     "char_shenqichi": {"旗袍": "深色羊绒披肩，丝质衬裙", "披肩": "墨绿丝绒高领旗袍，翡翠金簪"},
     "char_peijinxue": {"护腕": "玄衣飞鱼服，腕间旧疤，腰佩绣春刀"},
     "char_eve": {"目镜": "暗紫丝质露肩衬衣，紫金色眼眸"},
+    "char_xusi": {"皮衣": "复古深色乐队短袖，银耳骨夹"},
+    "char_linzhixia": {"大衣": "米白高领毛衣，深色长裤"},
+    "char_guhuaijin": {"眼镜": "炭灰三件套西装，酒红领带"},
+    "char_suwanyin": {"披风": "暗红丝绒旗袍，珍珠耳坠"},
+    "char_xiewuwang": {"剑袍": "素白中衣，腕缠红绳", "发冠": "银发披散"},
+    "char_baili": {"发簪": "暗绯织金长裙，鸦发披散"},
 }
 DEFAULT_OUTFIT_CHANGES = {"西装": "白衬衫，领口微松", "手套": "深蓝军校制服，露出手腕",
                           "风衣": "黑色背心，金属耳扣", "外套": "浅色衬衫"}
 
 
-def stage_number(affection, secrets):
-    if affection >= 55 or secrets >= 3:
+def stage_number(affection, secrets, *, turn_count: int = 0, tension: int = 0) -> int:
+    if affection >= 55 or secrets >= 3 or (turn_count >= 10 and affection >= 42 and secrets >= 1):
         return 2
-    if affection >= 26 or secrets >= 2:
+    if (affection >= 26 or secrets >= 2
+            or (turn_count >= 5 and (affection >= 20 or (tension >= 92 and affection >= 12)))):
         return 1
     return 0
 
 
 def current_stage(session, entries):
-    return stage_number(session["affection"], secret_count(entries, session["triggered_lore_ids"]))
+    return stage_number(session["affection"], secret_count(entries, session["triggered_lore_ids"]),
+                        turn_count=session.get("turn_count", 0), tension=session.get("tension", 0))
 
 
 def initial(c):
@@ -90,6 +98,14 @@ def reaction(text, discovery):
         return 2, 0, 6, "迟疑，想要挽留"
     if re.search("抱|信你|相信|喜欢|担心|爱你|谢谢|陪你|牵|一起|别怕|心疼|对不起", text):
         return 7, 5, -7, "动容，放下戒心"
+    if re.search("傻逼|狗叫|叫声爹|当爹|有病|神经病|脑子|白痴|废物", text):
+        return -3, -2, 7, "冷眼微眯，怒极反静"
+    if re.search("搞点黄|涩涩|色色|看看腿|看腿|脱衣|脱了|摸一下|睡你|馋你", text):
+        return 1, -2, 8, "耳根微热，冷面强压"
+    if re.search("你要啥|到底要啥|干啥|想怎样|到底想|几个意思|什么意思|说人话", text):
+        return 1, 1, 5, "不再兜圈，准备摊牌"
+    if re.search(r"^(?:好|行|可以|成|答应|依你|听你的)[。！!~～]*$|写了|签了|画押", text.strip()):
+        return 5, 4, 3, "暗松一口气，立刻行动"
     return 3, 2, 4 if discovery else -2, "心事被撞破" if discovery else ""
 
 
@@ -115,7 +131,13 @@ def advance(session, character, entries, hits, text, suggested=None):
                  "char_kael": ["安全屋", "天台", "面馆", "电梯"],
                  "char_shenqichi": ["金库", "展厅", "露台", "藏品室"],
                  "char_peijinxue": ["诏狱", "值房", "长街", "渡口"],
-                 "char_eve": ["诊疗室", "吧台", "后巷", "天台"]}
+                 "char_eve": ["诊疗室", "吧台", "后巷", "天台"],
+                 "char_xusi": ["琴房", "天台", "操场", "录音棚"],
+                 "char_linzhixia": ["穹顶", "观测台", "值班室", "缆车站"],
+                 "char_guhuaijin": ["包厢", "舞池", "银行", "照相馆"],
+                 "char_suwanyin": ["包厢", "餐车", "站台", "码头"],
+                 "char_xiewuwang": ["锁仙台", "寒潭", "藏经阁", "梅林"],
+                 "char_baili": ["当铺", "后院", "胡同", "镜中"]}
     for place in locations.get(character["id"], ["门外", "窗边", "走廊", "露台"]):
         if re.search(r"(?:去|走到|来到|走进|回到|前往|带我去).{0,4}" + place, text):
             delta["current_location"] = place
@@ -130,7 +152,16 @@ def advance(session, character, entries, hits, text, suggested=None):
     if character["id"] == "char_shenqichi" and re.search(r"披上.{0,5}披肩", text) and "披肩" not in outfit:
         delta["character_outfit"] = outfit + "，深色羊绒披肩"
     for item, replacement in removals.items():
-        if item in outfit and re.search(r"(?:脱下|脱掉|摘下|取下|解下|卸下)[^，。！？]{0,8}" + item, text):
+        if not re.search(r"(?:脱下|脱掉|摘下|取下|解下|卸下)[^，。！？]{0,8}" + item, text):
+            continue
+        if item == "发冠":
+            # The opening shows the crown even though only the robe and thread are listed.
+            current = delta.get("character_outfit", outfit)
+            if replacement not in current:
+                delta["character_outfit"] = current + "，" + replacement
+        elif item in outfit:
+            if item == "剑袍" and "银发披散" in outfit:
+                replacement += "，银发披散"
             delta["character_outfit"] = replacement
     if re.search("穿回|重新戴上|穿上外套", text):
         delta["character_outfit"] = character["initial_outfit"]
@@ -143,5 +174,7 @@ def advance(session, character, entries, hits, text, suggested=None):
             delta.pop(field, None)
     total = secret_count(entries, session["triggered_lore_ids"] + ids)
     # Legacy flag records the first breakthrough even if affection later falls.
-    delta["chapter_completed"] = session["chapter_completed"] or stage_number(affection, total) == 2
+    delta["chapter_completed"] = session["chapter_completed"] or stage_number(
+        affection, total, turn_count=session["turn_count"] + 1, tension=session["tension"] + delta["tension"]
+    ) == 2
     return delta

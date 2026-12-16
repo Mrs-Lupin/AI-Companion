@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Example root crontab entry: 15 3 * * * /opt/velvet/deploy/backup-db.sh
+# Host-side online snapshot of the live SQLite file mounted by velvet at /data.
 set -euo pipefail
 umask 077
 python3 - <<'PY'

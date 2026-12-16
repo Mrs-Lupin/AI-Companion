@@ -82,6 +82,12 @@ export function Photo({ moment, busy, animate, activate }: {
   activate: (url: string) => void;
 }) {
   const video = safeImage(moment.video_url || "");
+  const image = safeImage(moment.image_url);
+  const photoDownloadHref = image
+    ? image.startsWith("data:")
+      ? image
+      : image + (image.includes("?") ? "&" : "?") + "download=true"
+    : undefined;
   return (
     <div className="stack">
       <PhotoFrame moment={moment} />
@@ -98,15 +104,35 @@ export function Photo({ moment, busy, animate, activate }: {
           <a className="secondary inline-flex items-center gap-2" download href={video + "?download=true"}>
             <Download size={16} />下载 MP4
           </a>
+          {photoDownloadHref && (
+            <a
+              className="secondary inline-flex items-center gap-2"
+              download={"velvet-polaroid-" + moment.id + ".png"}
+              href={photoDownloadHref}
+            >
+              <Download size={16} />下载相片
+            </a>
+          )}
         </div>
       ) : (
         <>
           {moment.video_status === "failed" && (
             <p role="alert" className="text-sm text-rose-200">{moment.video_error || "动态影像生成失败"}，可重新尝试。</p>
           )}
-          <button className="primary" disabled={busy} onClick={animate}>
-            <Film />✦ 让照片动起来 (5s 动态影像)
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button className="primary flex-1" disabled={busy} onClick={animate}>
+              <Film />✦ 让照片动起来 (5s 动态影像 · 💎 20)
+            </button>
+            {photoDownloadHref && (
+              <a
+                className="secondary inline-flex items-center justify-center gap-2"
+                download={"velvet-polaroid-" + moment.id + ".png"}
+                href={photoDownloadHref}
+              >
+                <Download size={16} />下载相片
+              </a>
+            )}
+          </div>
         </>
       )}
     </div>
@@ -211,7 +237,7 @@ export function WhatIf({ busy, branch }: { busy: boolean; branch: (premise: stri
         onClick={() => branch(premise.trim())}
       >
         <GitBranch />
-        开启平行分支
+        开启平行分支 · 💎 1
       </button>
     </div>
   );
@@ -333,7 +359,7 @@ export function MemoryArchive({ s, busy, save, consolidate }: {
           {s.memory_updated_turn > 0 && <small>上次整理于第 {s.memory_updated_turn} 轮</small>}
         </div>
         <button className="secondary" disabled={dirty} onClick={consolidate}>
-          <Sparkles /> AI 提炼长期记忆
+          <Sparkles /> AI 提炼长期记忆 · 💎 1
         </button>
       </div>
       <div className="filters flex-wrap" aria-label="记忆分类">

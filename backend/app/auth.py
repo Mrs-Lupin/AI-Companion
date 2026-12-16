@@ -75,12 +75,30 @@ def _enabled(row):
         raise HTTPException(403, "该账号已被管理员停用")
 
 
+def _migrate_guest(conn, guest_id: str | None, target_uid: str):
+    if not guest_id or guest_id == target_uid:
+        return
+    if not conn.execute("SELECT 1 FROM users WHERE id=? AND is_guest=1", (guest_id,)).fetchone():
+        return
+    conn.execute("UPDATE sessions SET user_id=? WHERE user_id=?", (target_uid, guest_id))
+    conn.execute("UPDATE characters SET owner_user_id=? WHERE owner_user_id=?", (target_uid, guest_id))
+    has_default = conn.execute("SELECT 1 FROM personas WHERE user_id=? AND is_default=1", (target_uid,)).fetchone()
+    if has_default:
+        conn.execute("UPDATE personas SET is_default=0 WHERE user_id=?", (guest_id,))
+    conn.execute("UPDATE personas SET user_id=? WHERE user_id=?", (target_uid, guest_id))
+    conn.execute("""INSERT OR IGNORE INTO user_bookmarks (user_id, character_id, created_at)
+                    SELECT ?, character_id, created_at FROM user_bookmarks WHERE user_id=?""",
+                 (target_uid, guest_id))
+    conn.execute("UPDATE telemetry_events SET user_id=? WHERE user_id=?", (target_uid, guest_id))
+    conn.execute("DELETE FROM users WHERE id=? AND is_guest=1", (guest_id,))
+
+
 def _create_user(conn, username, password_hash, display_name, email, verified=False):
-    first = conn.execute("SELECT 1 FROM users LIMIT 1").fetchone() is None
+    first = conn.execute("SELECT 1 FROM users WHERE COALESCE(is_guest, 0)=0 LIMIT 1").fetchone() is None
     now = db.now()
     row = dict(id=db.uid("user"), username=username, display_name=display_name or username,
                password_hash=password_hash, role="admin" if first else "user", created_at=now,
-               email=email, email_verified=verified, is_disabled=False, last_active_at=now)
+               email=email, email_verified=verified, is_disabled=False, is_guest=False, last_active_at=now)
     db.insert(conn, "users", row)
     wallet_service.grant_signup_bonus(conn, row)
     if first:
@@ -88,7 +106,25 @@ def _create_user(conn, username, password_hash, display_name, email, verified=Fa
     return row
 
 
-def register(username: str, password: str, display_name: str | None = None, email: str | None = None):
+def create_guest():
+    now = db.now()
+    with db.connect(write=True) as conn:
+        username = "guest_" + secrets.token_hex(6)
+        while conn.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
+            username = "guest_" + secrets.token_hex(6)
+        row = dict(id=db.uid("guest"), username=username, display_name="试玩访客",
+                   password_hash=hash_password(secrets.token_urlsafe(24)), role="user",
+                   created_at=now, email=None, email_verified=False, is_disabled=False,
+                   is_guest=True, credits=3, last_active_at=now)
+        db.insert(conn, "users", row)
+        db.insert(conn, "credit_ledger", dict(id=db.uid("ledger"), user_id=row["id"], delta=3,
+                                              balance_after=3, kind="guest_trial",
+                                              note="游客免登录试玩礼遇（3 轮体验）", created_at=now))
+        return issue_token(conn, row["id"]), public_user(row)
+
+
+def register(username: str, password: str, display_name: str | None = None, email: str | None = None,
+             *, guest_id: str | None = None):
     password_hash = hash_password(password)
     email = email.lower() if email else None
     with db.connect(write=True) as conn:
@@ -97,6 +133,7 @@ def register(username: str, password: str, display_name: str | None = None, emai
         if email and conn.execute("SELECT 1 FROM users WHERE LOWER(email)=?", (email,)).fetchone():
             raise HTTPException(409, "该邮箱已被绑定")
         row = _create_user(conn, username, password_hash, display_name, email)
+        _migrate_guest(conn, guest_id, row["id"])
         return issue_token(conn, row["id"]), public_user(row)
 
 
@@ -108,14 +145,33 @@ def _sign_in(conn, uid, **changes):
     return issue_token(conn, uid), public_user(row | changes)
 
 
-def login(username: str, password: str):
+def login(username: str, password: str, *, guest_id: str | None = None):
     with db.connect() as conn:
-        row = conn.execute("SELECT * FROM users WHERE username=? OR LOWER(email)=?",
+        row = conn.execute("SELECT * FROM users WHERE (username=? OR LOWER(email)=?) AND COALESCE(is_guest, 0)=0",
                            (username, username.lower())).fetchone()
     if not row or not verify_password(password, row["password_hash"]):
         raise HTTPException(401, "用户名或密码错误")
     with db.connect(write=True) as conn:
+        _migrate_guest(conn, guest_id, row["id"])
         return _sign_in(conn, row["id"])
+
+
+def update_profile(uid: str, *, display_name: str | None = None,
+                   current_password: str | None = None, new_password: str | None = None) -> dict:
+    with db.connect(write=True) as conn:
+        row = db.get(conn, "users", uid)
+        if not row or row.get("is_guest"):
+            raise HTTPException(403, "请先注册正式账号后再修改个人资料")
+        changes: dict = {}
+        if display_name is not None:
+            changes["display_name"] = display_name
+        if new_password is not None:
+            if not current_password or not verify_password(current_password, row["password_hash"]):
+                raise HTTPException(401, "当前密码不正确")
+            changes["password_hash"] = hash_password(new_password)
+        if changes:
+            db.update(conn, "users", uid, changes)
+        return public_user(db.get(conn, "users", uid))
 
 
 def _send_smtp(cfg, email, code):
@@ -150,7 +206,7 @@ async def send_email_code(email, *, preview):
                             (email,)).fetchone()
         if last and created - datetime.fromisoformat(last[0]) < timedelta(seconds=60):
             raise HTTPException(429, "验证码发送过于频繁，请 60 秒后再试")
-        preview = preview or conn.execute("SELECT 1 FROM users LIMIT 1").fetchone() is None
+        preview = preview or conn.execute("SELECT 1 FROM users WHERE COALESCE(is_guest, 0)=0 LIMIT 1").fetchone() is None
         conn.execute("UPDATE email_codes SET used_at=?, code_preview=NULL WHERE email=? AND used_at IS NULL",
                      (now, email))
         db.insert(conn, "email_codes", dict(id=cid, email=email, created_at=now,
@@ -167,7 +223,7 @@ async def send_email_code(email, *, preview):
     return dict(delivery="local_preview", dev_code=code if preview else None)
 
 
-def verify_email_login(email, code, display_name=None):
+def verify_email_login(email, code, display_name=None, *, guest_id: str | None = None):
     email = email.lower()
     with db.connect(write=True) as conn:
         now = db.now()
@@ -178,8 +234,9 @@ def verify_email_login(email, code, display_name=None):
             raise HTTPException(429, "验证码错误次数过多，请重新获取")
         if row and hmac.compare_digest(row["code_hash"], token_digest(email + ":" + code)):
             conn.execute("UPDATE email_codes SET used_at=?, code_preview=NULL WHERE id=?", (now, row["id"]))
-            existing = conn.execute("SELECT id FROM users WHERE LOWER(email)=?", (email,)).fetchone()
+            existing = conn.execute("SELECT id FROM users WHERE LOWER(email)=? AND COALESCE(is_guest, 0)=0", (email,)).fetchone()
             if existing:
+                _migrate_guest(conn, guest_id, existing["id"])
                 return _sign_in(conn, existing["id"], email_verified=True)
             prefix = email.split("@")[0]
             stem = re.sub(r"[^\w.-]", "_", prefix)[:26]
@@ -188,6 +245,7 @@ def verify_email_login(email, code, display_name=None):
                 username = stem + "_" + secrets.token_hex(2)
             user = _create_user(conn, username, hash_password(secrets.token_urlsafe(32)),
                                 display_name or prefix[:60], email, verified=True)
+            _migrate_guest(conn, guest_id, user["id"])
             return issue_token(conn, user["id"]), public_user(user)
         if row:
             conn.execute("UPDATE email_codes SET attempts=attempts+1 WHERE id=?", (row["id"],))

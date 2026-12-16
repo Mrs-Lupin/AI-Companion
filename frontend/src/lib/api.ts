@@ -14,6 +14,7 @@ import type {
   TurnStatus,
   AuthState,
   Character,
+  CharacterPatch,
   Profile,
   Persona,
   SessionRow,
@@ -36,13 +37,15 @@ import type {
 
 export type TTSContext = { session_id?: string; action_context?: string; mood?: string };
 
+export const basePath = (process.env.NEXT_PUBLIC_BASE_PATH || "").replace(/\/+$/, "");
+export const assetUrl = (path: string) => basePath + path;
 const envBase = process.env.NEXT_PUBLIC_API_BASE_URL;
 export const rawBase = (envBase ?? (process.env.NODE_ENV === "production" ? "" : "http://127.0.0.1:8000")).replace(
   /\/+$/,
   "",
 );
 export const apiOrigin = rawBase;
-const base = rawBase + "/api";
+const base = (rawBase || basePath) + "/api";
 const tokenKey = "velvet-auth-token";
 let memoryToken: string | null | undefined;
 export const authToken = {
@@ -106,18 +109,28 @@ export function walletDirty() {
   if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("velvet:wallet-dirty"));
 }
 
+const LOCALIZED_ERRORS: Record<string, string> = {
+  "sessions record not found": "未找到该段故事记录，可能已被删除或无权访问。",
+  "characters record not found": "未找到该角色档案，可能已被删除或未公开。",
+  "personas record not found": "未找到该玩家角色卡。",
+  "Upload not found": "未找到对应的媒体文件。",
+};
+
 function apiFailure(status: number, detail: unknown, session = false) {
   const data = detail && typeof detail === "object" && !Array.isArray(detail)
     ? detail as Record<string, unknown> : undefined;
   const code = typeof data?.code === "string" ? data.code : undefined;
   const fallback = "请求失败 " + status;
-  const message = data ? String(data.message || fallback)
+  const rawMessage = data ? String(data.message || fallback)
     : status === 409 && session ? "剧情已在其他窗口更新，请刷新后重试。"
     : Array.isArray(detail) ? detail.map((d) => d.loc.at(-1) + " · " + d.msg).join("，")
     : String(detail || fallback);
+  const message = LOCALIZED_ERRORS[rawMessage] || rawMessage;
   if (typeof window !== "undefined") {
     if (code === "SAFETY_CRISIS_HELP") window.dispatchEvent(new CustomEvent("velvet:crisis-help", { detail }));
-    if (status === 402) window.dispatchEvent(new CustomEvent("velvet:insufficient", { detail: message }));
+    else if (code === "GUEST_TRIAL_ENDED" || code === "GUEST_UPGRADE_REQUIRED")
+      window.dispatchEvent(new CustomEvent("velvet:guest-upgrade", { detail: { code, message } }));
+    else if (status === 402) window.dispatchEvent(new CustomEvent("velvet:insufficient", { detail: message }));
   }
   return new ApiError(status, message, code, data);
 }
@@ -145,7 +158,7 @@ async function json<T>(path: string, method?: string, body?: object): Promise<T>
   try {
     return await (await request(path, method, body)).json();
   } finally {
-    if (method === "POST" && /\/(checkin|redeem|compile|consolidate|proactive-check|reroll|inspiration|video|cover-video|polaroid|what-if|credits)$/.test(path))
+    if (method === "POST" && /\/(checkin|redeem|compile|consolidate|proactive-check|reroll|inspiration|video|cover-video|polaroid|what-if|credits)$/.test(path.split("?")[0]))
       walletDirty();
   }
 }
@@ -208,6 +221,8 @@ export const api = {
   }) => json<{ created: RedeemCodeRow[] }>("/admin/redeem-codes", "POST", body),
   adminPatchRedeemCode: (code: string, is_active: boolean) =>
     json<RedeemCodeRow>("/admin/redeem-codes/" + encodeURIComponent(code), "PATCH", { is_active }),
+  adminClearAlerts: (scope: "error" | "all" = "error") =>
+    json<{ ok: boolean; deleted: number }>("/admin/alerts?scope=" + scope, "DELETE"),
   adminOverview: (days = 7) => json<AdminOverview>("/admin/overview?days=" + days),
   adminUsers: (filters: { q?: string; role?: string; sort?: string } = {}) =>
     json<AdminUserRow[]>("/admin/users?" + query(filters)),
@@ -222,6 +237,13 @@ export const api = {
   adminPatchCharacter: (id: string, is_public: boolean) =>
     json<AdminCharacterStat>("/admin/characters/" + encodeURIComponent(id), "PATCH", { is_public }),
   authMe: () => json<AuthState>("/auth/me"),
+  async guestLogin() {
+    const res = await json<AuthResponse>("/auth/guest", "POST", {});
+    authToken.set(res.token);
+    return res;
+  },
+  updateProfile: (patch: { display_name?: string; current_password?: string; new_password?: string }) =>
+    json<AuthResponse["user"]>("/auth/profile", "PATCH", patch),
   sendEmailCode: (email: string) => json<EmailCodeSent>("/auth/email/send-code", "POST", { email }),
   async verifyEmailCode(email: string, code: string, display_name?: string) {
     const res = await json<AuthResponse>("/auth/email/verify-login", "POST", { email, code, display_name });
@@ -252,7 +274,7 @@ export const api = {
   health: () => json<Health>("/health"),
   async tts(text: string, characterId: string, signal?: AbortSignal, context?: TTSContext): Promise<TTSResponse> {
     try {
-      const session_id = context?.session_id ?? window.location.pathname.match(/^\/play\/(session_[a-f0-9]+)\/?$/)?.[1];
+      const session_id = context?.session_id ?? window.location.pathname.match(/\/play\/(session_[a-f0-9]+)\/?$/)?.[1];
       const r = await request("/tts", "POST", {
         text,
         character_id: characterId,
@@ -275,6 +297,13 @@ export const api = {
   save: (patch: SettingsPatch) => json<Settings>("/settings", "POST", patch),
   characters: () => json<Character[]>("/characters"),
   previewCharacter: (cid: string) => json<Profile>("/characters/" + encodeURIComponent(cid)),
+  patchCharacter: (cid: string, patch: CharacterPatch) =>
+    json<Profile>("/characters/" + encodeURIComponent(cid), "PATCH", patch),
+  uploadCharacterAvatar: (cid: string, file: File) => {
+    const data = new FormData();
+    data.append("file", file);
+    return json<Profile>("/characters/" + encodeURIComponent(cid) + "/avatar", "POST", data);
+  },
   deleteCharacter: (cid: string) => json<{ ok: boolean }>("/characters/" + encodeURIComponent(cid), "DELETE"),
   deleteSession: (id: string) => json<{ ok: boolean }>(sid(id), "DELETE"),
   rewindMessage: (id: string, mid: string) =>
@@ -322,7 +351,8 @@ export const api = {
       patch ? "PATCH" : "POST",
       patch,
     ),
-  inspire: (id: string) => json<{ suggestions: Suggestion[] }>(sid(id) + "/inspiration", "POST"),
+  inspire: (id: string, refresh = false) =>
+    json<{ suggestions: Suggestion[] }>(sid(id) + "/inspiration" + (refresh ? "?refresh=true" : ""), "POST"),
   phone: (id: string) => json<Phone>(sid(id) + "/phone"),
   animateMoment: (id: string, mid: string, custom_note?: string) =>
     json<Moment>(sid(id) + "/moments/" + encodeURIComponent(mid) + "/video", "POST", { custom_note }),

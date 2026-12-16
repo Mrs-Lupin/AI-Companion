@@ -42,6 +42,8 @@ ACTIVITY = """
  UNION ALL SELECT id, last_active_at FROM users
  UNION ALL SELECT id, created_at FROM users
 """
+AVG_TTFT = """COALESCE(ROUND(AVG(ttft_ms) FILTER(
+    WHERE status='ok' AND kind IN ('rp_turn','reroll','proactive') AND ttft_ms>0),1),0)"""
 METRICS = """
  COUNT(*) calls, COALESCE(SUM(prompt_tokens+completion_tokens),0) total_tokens,
  COUNT(*) FILTER(WHERE status IN ('refusal_failover','refusal_blocked')) refusals,
@@ -74,7 +76,7 @@ def retention(conn, today, days):
         row = db.query(conn, """SELECT COUNT(*) eligible, COUNT(*) FILTER(WHERE EXISTS(
             SELECT 1 FROM sessions s JOIN messages m ON m.session_id=s.id
             WHERE s.user_id=u.id AND m.role='user' AND date(m.created_at)=date(u.created_at, ?)
-            )) retained FROM users u WHERE u.created_at>=? AND u.created_at<?""",
+            )) retained FROM users u WHERE COALESCE(u.is_guest,0)=0 AND u.created_at>=? AND u.created_at<?""",
             f"+{lag} days", (end - timedelta(days=days)).isoformat(), end.isoformat())[0]
         result.append(dict(day=lag, **row, rate=percent(row["retained"], row["eligible"])))
     return result
@@ -94,13 +96,13 @@ def overview_snapshot(days):
     with db.connect() as conn:
         reporting(conn)
         k = db.query(conn, """SELECT COUNT(*) total_users, COUNT(*) FILTER(WHERE is_disabled) disabled_users
-                            FROM users""")[0]
+                            FROM users WHERE COALESCE(is_guest,0)=0""")[0]
         active = db.query(conn, f"""SELECT COUNT(DISTINCT user_id) FILTER(WHERE at>=?) active_users_24h,
                           COUNT(DISTINCT user_id) active_users_window FROM ({ACTIVITY}) WHERE at>=?""",
                           (now - timedelta(hours=24)).isoformat(), since)[0]
         k.update(active)
-        k.update(total_credits_balance=scalar(conn, "SELECT COALESCE(SUM(credits),0) FROM users"),
-                 vip_users=scalar(conn, "SELECT COUNT(*) FROM users WHERE vip_expires_at>?", now.isoformat()),
+        k.update(total_credits_balance=scalar(conn, "SELECT COALESCE(SUM(credits),0) FROM users WHERE COALESCE(is_guest,0)=0"),
+                 vip_users=scalar(conn, "SELECT COUNT(*) FROM users WHERE COALESCE(is_guest,0)=0 AND vip_expires_at>?", now.isoformat()),
                  redeemed_codes_window=scalar(conn, "SELECT COUNT(*) FROM redeem_uses WHERE redeemed_at>=?", since),
                  safety_blocks_window=scalar(conn, """SELECT COUNT(*) FROM telemetry_events
                     WHERE created_at>=? AND status='safety_blocked'""", since))
@@ -110,15 +112,14 @@ def overview_snapshot(days):
                  total_polaroids=scalar(conn, "SELECT COUNT(*) FROM moments"),
                  proactive_messages_sent=scalar(conn, """SELECT COUNT(*) FROM messages WHERE role='assistant'
                     AND (variants_json LIKE '%"proactive": true%' OR variants_json LIKE '%"proactive":true%')"""))
-        metrics = db.query(conn, f"""SELECT {METRICS}, COALESCE(ROUND(AVG(ttft_ms)
-                  FILTER(WHERE status='ok' AND kind IN ('rp_turn','reroll','proactive')),1),0) ttft
+        metrics = db.query(conn, f"""SELECT {METRICS}, {AVG_TTFT} ttft
                   FROM telemetry_events WHERE created_at>=?""", since)[0]
         k.update(calls_window=metrics["calls"], total_tokens_window=metrics["total_tokens"],
                  refusal_count_window=metrics["refusals"], failover_count_window=metrics["failovers"],
                  error_count_window=metrics["errors"], avg_ttft_ms=metrics["ttft"])
         models = db.query(conn, f"""SELECT kind, provider_host, model, {METRICS},
                  COUNT(*) FILTER(WHERE status IN ('ok','cache_hit')) ok_calls,
-                 COALESCE(ROUND(AVG(ttft_ms) FILTER(WHERE status='ok'),1),0) avg_ttft_ms,
+                 {AVG_TTFT} avg_ttft_ms,
                  ROUND(AVG(latency_ms),1) avg_latency_ms, SUM(prompt_tokens) prompt_tokens,
                  SUM(completion_tokens) completion_tokens FROM telemetry_events WHERE created_at>=?
                  GROUP BY kind,provider_host,model ORDER BY calls DESC""", since)
@@ -128,12 +129,13 @@ def overview_snapshot(days):
                          failover_rate=percent(model["failovers"], model["calls"]))
         alerts = db.query(conn, """SELECT t.*,u.username,u.display_name,c.name character_name FROM telemetry_events t
               LEFT JOIN users u ON t.user_id=u.id LEFT JOIN characters c ON t.character_id=c.id
-              WHERE t.status IN ('refusal_failover','refusal_blocked','safety_blocked','error') ORDER BY t.created_at DESC LIMIT 25""")
+              WHERE t.created_at>=? AND t.status IN ('refusal_failover','refusal_blocked','safety_blocked','error')
+              ORDER BY t.created_at DESC LIMIT 25""", since)
         codes = db.query(conn, """SELECT email,code_preview,expires_at,created_at FROM email_codes
               WHERE code_preview IS NOT NULL AND used_at IS NULL AND expires_at>? ORDER BY created_at DESC""", db.now())
         entries = lore_index(conn)
         stages = Counter(state.current_stage(s, entries[s["character_id"]]) for s in db.query(conn,
-            "SELECT character_id,affection,triggered_lore_ids_json FROM sessions"))
+            "SELECT character_id,affection,trust,tension,turn_count,triggered_lore_ids_json FROM sessions"))
         funnel = [dict(stage=i, label=label, count=stages[i], percentage=percent(stages[i], k["total_sessions"]))
                   for i, label in enumerate(STAGES)]
         result = dict(kpis=k, stage_funnel=funnel, daily_series=daily_activity(conn, now.date(), days),
@@ -142,8 +144,18 @@ def overview_snapshot(days):
     return result
 
 
+@router.delete("/alerts", response_model=schemas.AdminClearAlertsResponse)
+def clear_alerts(scope: Literal["error", "all"] = "error"):
+    # Safety blocks remain in the audit trail even when clearing all model alerts.
+    statuses = ("error",) if scope == "error" else ("error", "refusal_failover", "refusal_blocked")
+    marks = ",".join("?" * len(statuses))
+    with db.connect(write=True) as conn:
+        deleted = conn.execute(f"DELETE FROM telemetry_events WHERE status IN ({marks})", statuses).rowcount
+    return {"ok": True, "deleted": deleted}
+
+
 USER_ROWS = """
- SELECT u.credits,u.vip_expires_at,u.last_checkin_date,u.id,u.username,u.display_name,u.role,u.email,u.email_verified,u.is_disabled,u.last_active_at,u.created_at,
+ SELECT u.credits,u.vip_expires_at,u.last_checkin_date,u.id,u.username,u.display_name,u.role,u.email,u.email_verified,u.is_disabled,u.is_guest,u.last_active_at,u.created_at,
  (SELECT COUNT(*) FROM sessions WHERE user_id=u.id) session_count,
  (SELECT COALESCE(SUM(turn_count),0) FROM sessions WHERE user_id=u.id) total_turns,
  (SELECT COUNT(*) FROM sessions s JOIN messages m ON s.id=m.session_id WHERE s.user_id=u.id) message_count,
@@ -165,7 +177,7 @@ def account(row):
 @router.get("/users")
 def users(q: str = "", role: Literal["", "admin", "user", "disabled"] = "", sort: str = "recent"):
     order = {"credits": "u.credits", "created": "u.created_at", "turns": "total_turns"}.get(sort, "COALESCE(u.last_active_at,u.created_at)")
-    filters, params = ["1"], []
+    filters, params = ["COALESCE(u.is_guest, 0)=0"], []
     if q.strip():
         filters.append("(" + " OR ".join(f"instr(fold(u.{field}), fold(?))"
                        for field in ("id", "username", "display_name", "email")) + ")")
@@ -299,7 +311,7 @@ def character_stats(conn, cid=None):
         FROM messages m JOIN sessions s ON m.session_id=s.id WHERE m.role='assistant' AND m.seq>1
         AND (? IS NULL OR s.character_id=?) GROUP BY s.character_id""", cid, cid)}
     groups = defaultdict(list)
-    for s in db.query(conn, """SELECT user_id,character_id,turn_count,affection,triggered_lore_ids_json
+    for s in db.query(conn, """SELECT user_id,character_id,turn_count,affection,tension,triggered_lore_ids_json
             FROM sessions WHERE (? IS NULL OR character_id=?)""", cid, cid):
         groups[s["character_id"]].append(s)
     for c in cards:

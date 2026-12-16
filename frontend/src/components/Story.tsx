@@ -12,6 +12,7 @@ import {
   ArrowDown,
   Diamond,
   Check,
+  Copy,
 } from "lucide-react";
 import { api, reason } from "@/lib/api";
 import { active, type Message, type Session } from "@/lib/types";
@@ -204,7 +205,9 @@ export function useVoice(characterId: string, sessionId?: string, mood?: string)
         }
         const line = new SpeechSynthesisUtterance(text);
         const zh = synth.getVoices().filter((v) => /^zh[-_]CN/i.test(v.lang));
-        const female = ["char_shenqichi", "char_peijinxue", "char_eve"].includes(characterId);
+        const female = [
+          "char_shenqichi", "char_peijinxue", "char_eve", "char_linzhixia", "char_suwanyin", "char_baili",
+        ].includes(characterId);
         const preferred = female
           ? /Xiaoxiao|Xiaoyi|Ting-Ting|Tingting|Meijia|\bFemale\b/i
           : /Yunxi|Yunjian|Kangkang|\bMale\b/i;
@@ -276,6 +279,64 @@ export function extractActionCue(blocks: ReturnType<typeof parseProse>, speechIn
   return segments.join(" ").replace(/\s+/g, " ").trim().slice(0, 240);
 }
 
+const PREV_BYSTANDER_RE =
+  /席[上间][^。！？]*哄笑|宾客[^。！？]*(?:议论|哄笑|起哄)|有人[^。！？]*(?:问|说|笑|起哄|议论|插嘴|搭腔)|最后一名书吏|书吏[^。！？]*(?:退到|迟疑|低声|禀)|侍者[^。！？]*(?:躬身|提醒|低声|问)|拍卖师[^。！？]*(?:报|问|喊|提醒)|司仪[^。！？]*(?:宣布|笑|高声)|你(?:回了|回道|开口|低声说|只说|发去|写下)/;
+const NEXT_BYSTANDER_RE =
+  /^(?:电子(?:女声|音|合成音)|广播(?:声|里)?|扩音器里|机械音|系统提示音|人群里有人|哄笑声里)/;
+const RESPECTFUL_BYSTANDER_OPEN_RE = /^(?:沈总|陆总|谢长官|裴大人)，您/;
+
+export function isBystanderSpeech(blocks: ReturnType<typeof parseProse>, speechIndex: number): boolean {
+  const current = blocks[speechIndex];
+  if (!current || current.type !== "speech") return false;
+  if (RESPECTFUL_BYSTANDER_OPEN_RE.test(current.text.trim())) return true;
+  const prev = blocks[speechIndex - 1];
+  if (prev && (prev.type === "action" || prev.type === "plain")) {
+    const sentences = prev.text.split(/[。！？]/).map((s) => s.trim()).filter(Boolean);
+    const tail = sentences.at(-1) || prev.text;
+    if (PREV_BYSTANDER_RE.test(tail) || PREV_BYSTANDER_RE.test(prev.text.slice(-42))) return true;
+  }
+  const next = blocks[speechIndex + 1];
+  if (next && (next.type === "action" || next.type === "plain")) {
+    const head = next.text.split(/[。！？]/)[0]?.trim() || "";
+    if (NEXT_BYSTANDER_RE.test(head)) return true;
+  }
+  return false;
+}
+
+function PlayerBubble({ content }: { content: string }) {
+  const [copied, setCopied] = useState(false);
+  const segments = content.split(/(\*[^*\n]+\*)/g).filter(Boolean);
+  return (
+    <div className="mine-row">
+      <button
+        type="button"
+        className="icon mine-copy"
+        title={copied ? "已复制" : "复制台词"}
+        aria-label="复制台词"
+        onClick={() => {
+          void navigator.clipboard?.writeText(content).then(() => {
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1500);
+          }).catch(() => {});
+        }}
+      >
+        {copied ? <Check size={13} /> : <Copy size={13} />}
+      </button>
+      <p className="mine">
+        {segments.map((seg, i) =>
+          seg.length > 2 && seg.startsWith("*") && seg.endsWith("*") ? (
+            <em key={i} className="mine-action">
+              {seg.slice(1, -1)}
+            </em>
+          ) : (
+            seg
+          ),
+        )}
+      </p>
+    </div>
+  );
+}
+
 function Prose({ content, prefix, voice }: { content: string; prefix: string; voice: Voice }) {
   const blocks = parseProse(content);
   return (
@@ -291,19 +352,22 @@ function Prose({ content, prefix, voice }: { content: string; prefix: string; vo
             </div>
           );
         if (type === "speech") {
+          const bystander = isBystanderSpeech(blocks, i);
           const cue = extractActionCue(blocks, i);
           const stopTitle = voice.direction ? "停止朗读 · " + voice.direction : "停止朗读";
           return (
-            <div className="spoken" key={i}>
-              <button
-                className="wave"
-                title={loading ? "取消加载" : playing ? stopTitle : "朗读台词"}
-                aria-busy={loading}
-                aria-pressed={playing}
-                onClick={() => voice.speak(id, text, cue)}
-              >
-                {loading ? <Loading /> : playing ? <Square size={13} fill="currentColor" /> : <AudioLines size={16} />}
-              </button>
+            <div className={"spoken" + (bystander ? " bystander" : "")} key={i}>
+              {!bystander && (
+                <button
+                  className="wave"
+                  title={loading ? "取消加载" : playing ? stopTitle : "朗读台词"}
+                  aria-busy={loading}
+                  aria-pressed={playing}
+                  onClick={() => voice.speak(id, text, cue)}
+                >
+                  {loading ? <Loading /> : playing ? <Square size={13} fill="currentColor" /> : <AudioLines size={16} />}
+                </button>
+              )}
               “{text}”
             </div>
           );
@@ -466,15 +530,17 @@ function StoryStream({
         {messages.map((m) =>
           m.role === "assistant" ? (
             <Assistant key={m.id} m={m} {...actions} voice={voice} />
+          ) : m.role === "user" ? (
+            <PlayerBubble key={m.id} content={active(m).content} />
           ) : (
-            <p key={m.id} className={m.role === "user" ? "mine" : "event"}>
+            <p key={m.id} className="event">
               {active(m).content}
             </p>
           ),
         )}
         {pending && (
           <>
-            <p className="mine">{pending}</p>
+            <PlayerBubble content={pending} />
             <Prose content={partial} prefix="pending" voice={voice} />
             <p className="progress" role="status">
               <Loading />

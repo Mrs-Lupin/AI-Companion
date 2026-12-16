@@ -10,6 +10,7 @@ import {
   BookOpen,
   ArrowLeft,
   RefreshCw,
+  Settings2,
   Download,
   ShieldCheck,
   Radio,
@@ -32,9 +33,10 @@ import type {
   AuthState,
   Message,
   TelemetryEvent,
+  Settings,
 } from "@/lib/types";
-import { AuthModal } from "./Creator";
-import { Picture, safeImage } from "./UI";
+import { AuthModal, SettingsForm } from "./Creator";
+import { Modal, Picture, safeImage } from "./UI";
 import { parseProse } from "./Story";
 
 const tabs = ["运行大盘", "账号管理", "聊天记录审计", "角色与线索漏斗", "商业计费 & 卡密"];
@@ -47,6 +49,7 @@ const select = "max-w-full rounded-xl border border-white/15 bg-[#181324] px-3 p
 const muted = "text-xs text-zinc-400";
 const gold = "text-amber-200";
 const format = (n: number) => n.toLocaleString("zh-CN");
+const hasTTFT = (kind: string, ms: number) => ["rp_turn", "reroll", "proactive"].includes(kind) && ms > 0;
 const time = (iso: string | null) => (iso ? new Date(iso).toLocaleString("zh-CN", { hour12: false }) : "—");
 const average = (n: number, total: number) => (total ? (n / total).toFixed(1) : "0");
 const statusName = {
@@ -234,6 +237,8 @@ export default function AdminConsole() {
 function Workbench({ adminId }: { adminId: string }) {
   const [tab, setTab] = useState(0);
   const [days, setDays] = useState(7);
+  const [settings, setSettings] = useState<Settings>();
+  const gateway = useAction();
   const [revision, setRevision] = useState(0);
   const [target, setTarget] = useState({ userId: "", sessionId: "" });
   const jump: Jump = (userId = "", sessionId = "") => {
@@ -255,15 +260,15 @@ function Workbench({ adminId }: { adminId: string }) {
               className="space-y-1.5 rounded-2xl border border-amber-200/15 bg-amber-300/5 px-4 py-2 text-xs text-amber-100"
               title={billing.provider + " · 已用 $" + billing.budget_used.toFixed(2)}
             >
-              <p>
-                网关额度剩余 {"$"}
-                {billing.budget_remaining.toFixed(2)} / {"$"}
-                {billing.budget_limit.toFixed(2)}
-              </p>
-              <Bar
-                value={billing.budget_limit ? (billing.budget_remaining / billing.budget_limit) * 100 : 0}
-                color="bg-amber-300"
-              />
+              {billing.budget_limit > 0 ? (
+                <>
+                  <p className="text-amber-100/75">{billing.provider}</p>
+                  <p>网关额度剩余 ${billing.budget_remaining.toFixed(2)} / ${billing.budget_limit.toFixed(2)}</p>
+                  <Bar value={(billing.budget_remaining / billing.budget_limit) * 100} color="bg-amber-300" />
+                </>
+              ) : (
+                <p>{billing.provider} · 近30日已用 ${billing.budget_used.toFixed(2)}</p>
+              )}
             </div>
           )}
           <div className="flex rounded-full border border-white/10 p-1">
@@ -278,6 +283,14 @@ function Workbench({ adminId }: { adminId: string }) {
               </button>
             ))}
           </div>
+          <button
+            className={button}
+            disabled={gateway.busy}
+            onClick={() => gateway.run(async () => setSettings(await api.settings()))}
+          >
+            <Settings2 size={14} />
+            模型网关
+          </button>
           <button className={button} onClick={refresh}>
             <RefreshCw size={14} className={!report.data && !report.error ? "animate-spin" : ""} />
             刷新
@@ -290,8 +303,23 @@ function Workbench({ adminId }: { adminId: string }) {
       </header>
       <div className="mx-auto max-w-[1560px] space-y-6 px-5 pt-6 lg:px-9">
         <Tabs labels={tabs} current={tab} onChange={setTab} main />
+        {settings ? (
+          <Modal title="模型与网关设置" close={() => setSettings(undefined)} busy={gateway.busy} error={gateway.error}>
+            <SettingsForm
+              settings={settings}
+              busy={gateway.busy}
+              run={gateway.run}
+              saved={() => {
+                setSettings(undefined);
+                refresh();
+              }}
+            />
+          </Modal>
+        ) : (
+          gateway.error && <State error={gateway.error} />
+        )}
         {report.error && <State error={report.error} />}
-        {tab === 0 && (report.data ? <Overview data={report.data} jump={jump} /> : !report.error && <State />)}
+        {tab === 0 && (report.data ? <Overview data={report.data} jump={jump} refresh={refresh} /> : !report.error && <State />)}
         {tab === 1 && <Accounts adminId={adminId} jump={jump} revision={revision} refresh={refresh} />}
         {tab === 2 && <Audit {...target} revision={revision} />}
         {tab === 3 && <Characters revision={revision} refresh={refresh} />}
@@ -412,7 +440,13 @@ function StageFunnel({ data }: { data: AdminOverview }) {
   );
 }
 
-function Overview({ data, jump }: { data: AdminOverview; jump: Jump }) {
+function Overview({ data, jump, refresh }: { data: AdminOverview; jump: Jump; refresh: () => void }) {
+  const clear = useAction(refresh);
+  function clearErrors() {
+    if (confirm("确认清空已排查的模型报错日志？（安全红线拦截与正常调用统计将保留）")) {
+      void clear.run(() => api.adminClearAlerts("error"));
+    }
+  }
   const k = data.kpis;
   const cards = [
     [
@@ -428,7 +462,7 @@ function Overview({ data, jump }: { data: AdminOverview; jump: Jump }) {
       MessagesSquare,
     ],
     ["总对话轮数", format(k.total_turns), `主动触达 ${k.proactive_messages_sent} 次`, Radio],
-    ["平均首字延迟", format(k.avg_ttft_ms) + " ms", "TTFT · 在线剧情请求", Clock3],
+    ["平均首字延迟", k.avg_ttft_ms ? format(k.avg_ttft_ms) + " ms" : "—", "TTFT · 流式剧情请求", Clock3],
     ["累计 Token 消耗", format(k.total_tokens_window), `窗口内 ${format(k.calls_window)} 次调用 · 水晶余额 ${format(k.total_credits_balance)}`, Coins],
     [
       "风控拒答 / 切流 / 报错",
@@ -496,7 +530,7 @@ function Overview({ data, jump }: { data: AdminOverview; jump: Jump }) {
                 >
                   {m.provider_host === "offline" ? "离线" : m.ok_rate + "%"}
                 </td>
-                <td>{m.avg_ttft_ms + " ms"}</td>
+                <td>{hasTTFT(m.kind, m.avg_ttft_ms) ? format(m.avg_ttft_ms) + " ms" : "—"}</td>
                 <td>{m.avg_latency_ms + " ms"}</td>
                 <td title={`输入 ${m.prompt_tokens} · 输出 ${m.completion_tokens}`}>{format(m.total_tokens)}</td>
                 <td>
@@ -512,29 +546,38 @@ function Overview({ data, jump }: { data: AdminOverview; jump: Jump }) {
       </section>
       <div className={data.pending_email_codes.length ? "grid gap-4 lg:grid-cols-[2fr_1fr]" : ""}>
         <section className={box}>
-          <h2 className={heading}>
-            <TriangleAlert size={17} className="text-rose-300" />
-            最近风控拒答与异常日志流
-          </h2>
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <h2 className="flex items-center gap-2 text-base font-semibold">
+              <TriangleAlert size={17} className="text-rose-300" />
+              最近风控拒答与异常日志流
+            </h2>
+            {data.recent_alerts.some((e) => e.status === "error") && (
+              <div className="flex items-center gap-2">
+                <span className={muted}>全部时间</span>
+                <button className={button} disabled={clear.busy} onClick={clearErrors}>
+                  清空报错记录
+                </button>
+              </div>
+            )}
+          </div>
+          {clear.error && <State error={clear.error} />}
           {!data.recent_alerts.length && <State>暂无拒答或异常</State>}
           {data.recent_alerts.map((e) => (
-            <button
-              key={e.id}
-              disabled={!e.session_id}
-              onClick={() => jump(e.user_id || "", e.session_id || "")}
-              className="flex w-full flex-wrap justify-start! border-t-white/10! px-2 py-3 text-left text-xs"
-            >
-              <span className="text-rose-300">{statusName[e.status]}</span>
-              <span>
-                {e.display_name} {e.character_name}
-              </span>
-              <span className="text-violet-200">
+            <div key={e.id} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t border-white/10 py-3 text-xs">
+              <span className="rounded-full bg-rose-400/10 px-2 py-1 text-rose-200">{statusName[e.status]}</span>
+              <span>{e.display_name || "系统"}{e.character_name ? " · " + e.character_name : ""}</span>
+              <span className="break-all text-violet-200">
                 {kinds[e.kind] || e.kind} · {e.model}
               </span>
-              <span className="text-zinc-400">{e.error_detail}</span>
-              <time className="ml-auto">{time(e.created_at)}</time>
-              {e.session_id && <ChevronRight size={15} />}
-            </button>
+              <span className={muted}>{format(e.latency_ms)} ms</span>
+              <span className="wrap-anywhere text-zinc-200">{e.error_detail || "—"}</span>
+              <time className="ml-auto text-zinc-400">{time(e.created_at)}</time>
+              {e.session_id && (
+                <button className={button} onClick={() => jump(e.user_id || "", e.session_id || "")}>
+                  定位会话 <ChevronRight size={13} />
+                </button>
+              )}
+            </div>
           ))}
         </section>
         {!!data.pending_email_codes.length && (
@@ -555,7 +598,7 @@ function Overview({ data, jump }: { data: AdminOverview; jump: Jump }) {
 }
 
 type RefreshProps = { revision: number; refresh: () => void };
-function useAction(refresh: () => void) {
+function useAction(refresh?: () => void) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   async function run(action: () => Promise<unknown>) {
@@ -563,7 +606,7 @@ function useAction(refresh: () => void) {
     setError("");
     try {
       await action();
-      refresh();
+      refresh?.();
     } catch (e) {
       setError(failure(e));
     } finally {
@@ -1248,7 +1291,7 @@ function Telemetry({ events }: { events: TelemetryEvent[] }) {
           <td className={e.error_detail ? "text-rose-200" : "text-violet-200"}>
             {statusName[e.status]} · {e.status}
           </td>
-          <td>{e.ttft_ms}</td>
+          <td>{hasTTFT(e.kind, e.ttft_ms) ? format(e.ttft_ms) : "—"}</td>
           <td>{e.latency_ms}</td>
           <td>
             {e.prompt_tokens} / {e.completion_tokens}

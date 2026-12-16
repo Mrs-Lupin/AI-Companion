@@ -20,6 +20,11 @@ _probe_cache: dict[tuple[str, int], tuple[float, bool]] = {}
 _probe_lock = Lock()
 
 
+def _is_tavern_url(url: str) -> bool:
+    host = (urlsplit(url.strip()).hostname or "").lower()
+    return host == "deepseektavern.com" or host.endswith(".deepseektavern.com")
+
+
 def _is_intranet_url(url: str) -> bool:
     host = (urlsplit(url.strip()).hostname or "").lower()
     if not host or host in {"localhost", "127.0.0.1", "::1"}:
@@ -84,8 +89,10 @@ class Settings:
     network_mode: str = "auto"
     public_api_key: str = ""
     public_base_url: str = "https://deepseektavern.com/v1"
-    public_rp_model: str = "deepseek-tavern-v2-pro-low-pure"
-    public_utility_model: str = "deepseek-v4-flash"
+    public_rp_model: str = "deepseek-v4-pro"
+    public_utility_model: str = "gemini-3.5-flash-lite"
+    public_image_model: str = "nano-banana-2.1"
+    public_video_model: str = "gk-video-3.5"
     rp_standard_model: str = "gpt-4o-mini"
     rp_limitless_model: str = "gpt-4o"
     limitless_api_key: str = ""
@@ -165,18 +172,25 @@ def settings() -> Settings:
         # A key scoped to the old primary must not follow a change of gateway.
         primary_changed = public_url.rstrip("/") != s.base_url.strip().rstrip("/")
         shared_limitless = primary_changed and not s.limitless_base_url.strip()
-        shared_image = "/yz" in s.image_base_url or (
+        internal_image = "/yz" in s.image_base_url or _is_intranet_url(s.image_base_url)
+        shared_image = internal_image or (
             primary_changed and ("/yz" in s.base_url or "/yz" in public_url or s.image_model.startswith("gemini-")))
+        custom_external_image = bool(s.image_api_key and not shared_image)
+        use_tavern = _is_tavern_url(public_url) and s.public_api_key and not custom_external_image
+        image_url = "" if internal_image else s.image_base_url
+        image_key = "" if shared_image else s.image_api_key
         return replace(
             s,
             base_url=public_url,
             api_key=s.public_api_key,
             limitless_api_key="" if shared_limitless else s.limitless_api_key,
-            image_api_key="" if shared_image else s.image_api_key,
+            image_base_url=public_url if use_tavern else image_url,
+            image_api_key=s.public_api_key if use_tavern else image_key,
+            image_model=(s.public_image_model.strip() or "nano-banana-2.1") if use_tavern else s.image_model,
+            video_model=(s.public_video_model.strip() or "gk-video-3.5") if use_tavern else s.video_model,
             rp_standard_model=s.public_rp_model.strip() or s.rp_standard_model,
             utility_fast_model=s.public_utility_model.strip() or s.utility_fast_model,
             embedding_model="" if "/yz" in s.base_url else s.embedding_model,
-            image_base_url="" if "/yz" in s.image_base_url else s.image_base_url,
         )
     return s
 

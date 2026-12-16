@@ -1,7 +1,8 @@
 """Hook to open-ended story. The local story uses the hook as evidence in a time loop."""
+import re
 
 from .. import db
-from ..core.llm_router import LLMRouter, fragment
+from ..core.llm_router import LLMRouter, format_prose, fragment
 from ..seed_data import custom_character, lore, phone, story_title
 
 
@@ -101,10 +102,12 @@ async def compile_story(config, hook, name=None, category=None):
     template["lores"] = [dict(title="", category="item|past|scene|weakness", keywords=[""], content="", demo_reaction="")]
     result = await LLMRouter(config).json_completion(
         "你是中文互动小说编剧。依据 hook 和指定姓名、类型创作全员成年的开放式故事，返回严格 JSON。只设定前史和开场冲突，标题不加章节编号。"
-        "first_message 写700至1000字，三幕用两个⸻分隔，旁白用*单星号*，对话用英文双引号。"
+        "first_message 写700至1000字，三幕用两个⸻分隔，旁白用*单星号*。"
         "chapter_goal 描写当下的关系张力，chapter_clue 提供可观察的细节。stages 按戒备、动摇、破冰写三组情感倾向、过往秘密与手机彩蛋。"
         "lores 恰好八条不同线索，含关键词。content 只写过去已发生的客观事实、道具和人物前史。禁止预设未来事件、玩家选择或结局。demo_reaction 用开场格式写此刻的微表情和回应。"
-        "遵照 schema，所有值必须填写。", dict(hook=hook, name=name, category=category, schema=template))
+        "遵照 schema，所有值必须填写。"
+        "JSON 字符串内除对话包裹外勿使用未转义英文双引号；first_message 对话可用「」或转义双引号。",
+        dict(hook=hook, name=name, category=category, schema=template), timeout=135.0)
     try:
         def string(x):
             if not isinstance(x, str) or not x.strip() or len(x) > 6000:
@@ -113,20 +116,30 @@ async def compile_story(config, hook, name=None, category=None):
 
         values = {k: string(result[k]) for k in fields}
         values["title"] = story_title(values["title"])
-        story = values["first_message"]
-        if not 700 <= len(story) <= 1000 or story.count("⸻") != 2 or "*" not in story or '"' not in story:
+        raw_story = string(result["first_message"])
+        if raw_story.count("⸻") != 2:
+            normalized = re.sub(r"(?:\r?\n)\s*(?:---+|———+|___+|\*\*\*+)\s*(?:\r?\n)", "\n\n⸻\n\n", raw_story)
+            if normalized.count("⸻") == 2:
+                raw_story = normalized
+        story = format_prose(raw_story)
+        values["first_message"] = story
+        if (not 420 <= len(story) <= 2400 or story.count("⸻") != 2 or "*" not in story
+                or not any(q in story for q in ('"', '“', '「'))):
             return fallback
         if len(result["lores"]) != 8 or len(result["stages"]) != 3:
             return fallback
         entries, phones, locks = [], {}, {}
+        seen_titles: set[str] = set()
         for i, row in enumerate(result["lores"], 1):
             keys = row["keywords"]
             if not isinstance(keys, list) or not keys or row["category"] not in ("item", "past", "scene", "weakness"):
                 return fallback
-            entries.append(lore(c["id"], i, string(row["title"]), row["category"], [string(k) for k in keys],
+            title = string(row["title"])
+            if title in seen_titles:
+                title = f"{title[:92]}·{i}"
+            seen_titles.add(title)
+            entries.append(lore(c["id"], i, title, row["category"], [string(k) for k in keys],
                                 string(row["content"]), string(row["demo_reaction"]), 26 if i >= 7 else -20))
-        if len({e["title"] for e in entries}) != 8:
-            return fallback
         for i, row in enumerate(result["stages"]):
             key = f"stage{i}"
             phones[key] = phone(*(string(row[k]) for k in ("draft", "note", "search", "contact", "chat")))

@@ -42,6 +42,7 @@ export function useWallet(initial?: User | null) {
   function handle(e: unknown, silent = false) {
     if (!(e instanceof ApiError)) return false;
     if (e.code === "SAFETY_CRISIS_HELP") return true; // Also handled for nested requests by the event above.
+    if (e.code === "GUEST_TRIAL_ENDED" || e.code === "GUEST_UPGRADE_REQUIRED") return true;
     if (e.status !== 402) return false;
     setNotice(silent ? undefined : e.message);
     return true;
@@ -57,6 +58,28 @@ export function useWallet(initial?: User | null) {
 }
 
 export function WalletBadge({ user, onClick }: { user: User; onClick: () => void }) {
+  if (user.is_guest) {
+    return (
+      <button
+        onClick={() =>
+          window.dispatchEvent(
+            new CustomEvent("velvet:guest-upgrade", {
+              detail: {
+                code: "GUEST_UPGRADE_REQUIRED",
+                message: "注册正式账号即可永久保存当前剧情进度，并获赠 80 灵感水晶！",
+              },
+            }),
+          )
+        }
+        title="试玩模式 · 点击注册正式账号并领取 80 水晶"
+        className="shrink-0 gap-1.5! rounded-full! border-amber-300/35! bg-amber-400/15! px-3! py-2 text-xs! whitespace-nowrap text-amber-100! tabular-nums"
+      >
+        <Gem size={14} className="text-amber-300" />
+        <span>试玩剩 {user.credits} 轮</span>
+        <span className="max-sm:hidden text-amber-200/90">· 注册领 80 水晶</span>
+      </button>
+    );
+  }
   return (
     <button onClick={onClick} title="灵感水晶钱包 & 会员兑换"
       className="shrink-0 gap-1.5! rounded-full! border-violet-300/30! bg-violet-400/10! px-3! py-2 text-xs! whitespace-nowrap text-violet-100! tabular-nums">
@@ -80,13 +103,14 @@ export function WalletModal({ user, close, insufficientNotice }: {
   const [busy, setBusy] = useState(false);
   const [code, setCode] = useState("");
   const [success, setSuccess] = useState("");
-  const [error, setError] = useState("");
+  const [loadError, setLoadError] = useState("");
+  const [actionError, setActionError] = useState("");
   useEffect(() => {
     let revision = 0;
     function refresh() {
       const ticket = ++revision;
       api.wallet().then((w) => { if (ticket === revision) setWallet(w); })
-        .catch((e) => { if (ticket === revision) setError(reason(e)); });
+        .catch((e) => { if (ticket === revision) setLoadError(reason(e)); });
     }
     refresh();
     window.addEventListener("velvet:wallet-dirty", refresh);
@@ -97,7 +121,7 @@ export function WalletModal({ user, close, insufficientNotice }: {
   }, []);
   async function claim(redeem: boolean) {
     setBusy(true);
-    setError("");
+    setActionError("");
     setSuccess("");
     try {
       if (redeem) {
@@ -112,14 +136,14 @@ export function WalletModal({ user, close, insufficientNotice }: {
         setSuccess("已领取 +" + res.reward + " 水晶，明天再来吧！");
       }
     } catch (e) {
-      setError(reason(e));
+      setActionError(reason(e));
     } finally {
       setBusy(false);
     }
   }
   return (
-    <Modal title="灵感水晶钱包 & 会员兑换" close={close} busy={busy} error={error}>
-      {!wallet ? !error && <Loading /> : <div className="space-y-5 text-sm">
+    <Modal title="灵感水晶钱包 & 会员兑换" close={close} busy={busy} error={loadError}>
+      {!wallet ? !loadError && <Loading /> : <div className="space-y-5 text-sm">
         {insufficientNotice && !success && <p className="rounded-xl bg-amber-300/10 p-3 text-amber-200">{insufficientNotice}</p>}
         <section className="rounded-2xl border border-violet-300/20 bg-linear-to-br from-violet-400/15 to-amber-300/5 p-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -137,12 +161,19 @@ export function WalletModal({ user, close, insufficientNotice }: {
               ? "VIP 有效期至 " + stamp(wallet.vip_expires_at) : "普通会员 · 兑换 VIP 享无限畅聊"}
           </p>
         </section>
-        <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); void claim(true); }}>
-          <input aria-label="兑换码或活动口令" className="min-w-0" maxLength={120} value={code} onChange={(e) => setCode(e.target.value)}
-            placeholder="输入兑换码或活动口令，如 VELVET-XXXX-XXXX-XXXX" />
-          <button className="secondary" disabled={!code.trim() || busy}><Ticket size={16} />立即兑换</button>
-        </form>
-        {success && <p role="status" className="rounded-xl bg-emerald-400/10 p-3 text-emerald-200">{success}</p>}
+        <div className="space-y-2">
+          <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); void claim(true); }}>
+            <input aria-label="兑换码或活动口令" className="min-w-0" maxLength={120} value={code}
+              onChange={(e) => {
+                setCode(e.target.value);
+                if (actionError) setActionError("");
+              }}
+              placeholder="输入兑换码或活动口令，如 VELVET-XXXX-XXXX-XXXX" />
+            <button className="secondary" disabled={!code.trim() || busy}><Ticket size={16} />立即兑换</button>
+          </form>
+          {actionError && <p role="alert" className="error text-xs">{actionError}</p>}
+          {success && <p role="status" className="rounded-xl bg-emerald-400/10 p-3 text-emerald-200">{success}</p>}
+        </div>
         <details className="rounded-xl border border-white/10 px-4 py-3">
           <summary className="flex! w-full cursor-pointer justify-between!">计费标准 <small>当前会员价格 ▾</small></summary>
           <dl className="my-3 grid grid-cols-[1fr_auto] gap-2 text-xs text-zinc-300">

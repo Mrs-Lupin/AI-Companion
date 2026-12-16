@@ -12,8 +12,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
  id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE, display_name TEXT NOT NULL,
  password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('admin','user')),
- email TEXT, email_verified INTEGER DEFAULT 0, is_disabled INTEGER DEFAULT 0, last_active_at TEXT,
- credits INTEGER NOT NULL DEFAULT 80, vip_expires_at TEXT, last_checkin_date TEXT,
+ email TEXT, email_verified INTEGER DEFAULT 0, is_disabled INTEGER DEFAULT 0, is_guest INTEGER DEFAULT 0,
+ last_active_at TEXT, credits INTEGER NOT NULL DEFAULT 80, vip_expires_at TEXT, last_checkin_date TEXT,
  created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS credit_ledger (
@@ -131,7 +131,7 @@ CREATE INDEX IF NOT EXISTS session_album ON moments(session_id,created_at);
 JSON_FIELDS = {"tags", "stage_secrets", "phone_templates", "keywords", "pinned_memories",
                "triggered_lore_ids", "variants", "memory_sheet"}
 FLAGS = {"is_builtin", "is_public", "is_secret_flag", "is_default", "limitless_mode", "scene_play_mode",
-         "chapter_completed", "is_finale", "email_verified", "is_disabled", "is_active"}
+         "chapter_completed", "is_finale", "email_verified", "is_disabled", "is_active", "is_guest"}
 
 
 def now():
@@ -214,7 +214,7 @@ def _migrate(conn):
     # Indexes on new columns must be created after upgrading pre-account tables.
     for table, additions in {
         "users": {"email": "TEXT", "email_verified": "INTEGER DEFAULT 0",
-                  "is_disabled": "INTEGER DEFAULT 0", "last_active_at": "TEXT",
+                  "is_disabled": "INTEGER DEFAULT 0", "is_guest": "INTEGER DEFAULT 0", "last_active_at": "TEXT",
                   "credits": "INTEGER DEFAULT 80", "vip_expires_at": "TEXT", "last_checkin_date": "TEXT"},
         "characters": {"owner_user_id": "TEXT REFERENCES users(id)", "is_public": "INTEGER DEFAULT 0",
                        "avatar_url": "TEXT", "cover_video_url": "TEXT", "cover_video_status": "TEXT",
@@ -243,7 +243,9 @@ def _migrate(conn):
 
 
 def init_db():
+    from .main import clear_inspiration_cache
     from .services import safety_service
+    clear_inspiration_cache()
     safety_service.reset_rate_limits()
     with connect() as conn:
         conn.executescript(SCHEMA)
@@ -253,6 +255,10 @@ def init_db():
             if not conn.execute("SELECT 1 FROM characters WHERE id=?", (character["id"],)).fetchone():
                 add_character(conn, dict(character, is_public=True), entries)
                 continue
+            stages = json.dumps(character["stage_secrets"], ensure_ascii=False)
+            conn.execute("""UPDATE characters SET stage_secrets_json=?
+                            WHERE id=? AND is_builtin=1 AND stage_secrets_json IS NOT ?""",
+                         (stages, character["id"], stages))
             for entry in entries:
                 if not conn.execute("SELECT 1 FROM lorebook_entries WHERE id=?", (entry["id"],)).fetchone():
                     insert(conn, "lorebook_entries", entry)

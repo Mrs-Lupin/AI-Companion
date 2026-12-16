@@ -15,17 +15,21 @@ from PIL import Image
 from .. import config, db
 from . import wallet_service
 from . import telemetry_service as telemetry
-from .polaroid_service import gemini_root, image_key, portrait
+from .polaroid_service import gemini_root, image_key, portrait, tavern_image_root
 
 POLL_INTERVAL_SECONDS = 10.0
-MAX_POLLS = 36
+MAX_POLLS = 60
 MAX_VIDEO_BYTES = 40 * 1024 * 1024
 _active_polls: set[str] = set()
 _tasks: set[asyncio.Task] = set()
 
 
+def video_root(cfg) -> str | None:
+    return gemini_root(cfg) or tavern_image_root(cfg)
+
+
 def video_configured(cfg) -> bool:
-    return bool(gemini_root(cfg) and image_key(cfg) and cfg.video_model.strip())
+    return bool(video_root(cfg) and image_key(cfg) and cfg.video_model.strip())
 
 
 def frame_data_uri(character, image_url: str | None = None) -> tuple[str, str] | None:
@@ -65,9 +69,68 @@ def build_video_prompt(character, session=None, scene_text="", custom_note=None)
             + (custom_note or scene_text or "")[:140])
 
 
+def _upstream_video_error(exc: Exception, cfg) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        message = f"视频任务提交失败：HTTP {exc.response.status_code}"
+        try:
+            body = exc.response.json()
+        except ValueError:
+            return message
+        if not isinstance(body, dict):
+            return message
+        error = body.get("error")
+        if isinstance(error, dict):
+            error = error.get("message")
+        detail = (error if isinstance(error, str) else None) or body.get("message") or body.get("detail")
+        clean = (telemetry.scrub(str(detail or ""), cfg) or "")[:160]
+        return message + (f" ({clean})" if clean else "")
+    if isinstance(exc, httpx.TimeoutException):
+        return "视频任务提交失败：上游网关响应超时，请稍后重试"
+    return "视频任务提交失败：网关网络连接异常，请稍后重试"
+
+
+async def _submit_tavern_video(cfg, root, prompt, frame) -> tuple[str, str]:
+    model = cfg.video_model.strip()
+    if model.lower() == "grok-video-3.5":
+        model = "gk-video-3.5"
+    payload = dict(model=model, prompt=prompt, seconds="5")
+    if model.lower().startswith("minimax"):
+        payload.update(resolution="768P", aspect_ratio="9:16")
+        if frame:
+            payload.update(mode="shouweizhen", images=[frame[0]])
+    else:
+        if not frame:
+            raise HTTPException(422, "当前公网视频模型需要角色立绘或拍立得首帧图")
+        payload.update(resolution="720p", aspect_ratio="2:3", images=[frame[0]])
+    headers = {"Authorization": f"Bearer {image_key(cfg)}"}
+    try:
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            for attempt in range(3):
+                try:
+                    res = await client.post(f"{root}/videos", headers=headers, json=payload)
+                    res.raise_for_status()
+                    break
+                except httpx.HTTPStatusError as exc:
+                    if attempt == 2 or exc.response.status_code not in {429, 500, 502, 503, 504}:
+                        raise
+                except httpx.TransportError:
+                    if attempt == 2:
+                        raise
+                await asyncio.sleep(1.2 * (attempt + 1))
+            body = res.json()
+        task_id = body.get("id") or (body.get("data") or {}).get("id")
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise HTTPException(502, "视频任务提交失败：网关未返回任务编号")
+        return "tavern_videos", task_id.strip()
+    except (httpx.HTTPError, ValueError, AttributeError) as exc:
+        raise HTTPException(502, _upstream_video_error(exc, cfg)) from exc
+
+
 async def submit_gateway_video(cfg, prompt: str, frame: tuple[str, str] | None) -> tuple[str, str]:
     if not video_configured(cfg):
         raise HTTPException(422, "当前未配置支持视频生成的 AI Gateway 服务地址与密钥")
+    if troot := tavern_image_root(cfg):
+        return await _submit_tavern_video(cfg, troot, prompt, frame)
     root, model = gemini_root(cfg), cfg.video_model.strip()
     headers = {"Authorization": f"Bearer {image_key(cfg)}"}
     ratio = "adaptive" if frame else "3:4"
@@ -102,11 +165,27 @@ async def submit_gateway_video(cfg, prompt: str, frame: tuple[str, str] | None) 
             raise HTTPException(502, f"视频任务提交失败：{reason}")
         return ("happywan" if happywan else "unified"), task_id
     except (httpx.HTTPError, ValueError, AttributeError) as exc:
-        raise HTTPException(502, "视频任务提交失败：网关请求异常") from exc
+        raise HTTPException(502, _upstream_video_error(exc, cfg)) from exc
 
 
 async def query_gateway_video(client, root, key, protocol, task_id) -> dict:
     headers = {"Authorization": f"Bearer {key}"}
+    if protocol == "tavern_videos":
+        res = await client.get(f"{root}/videos/{quote(task_id, safe='')}", headers=headers)
+        res.raise_for_status()
+        body = res.json()
+        data = body.get("data") or {}
+        status = str(body.get("status") or data.get("status") or "").lower()
+        if status in ("completed", "succeeded", "success"):
+            url = body.get("url") or body.get("video_url") or data.get("url")
+            if isinstance(url, str) and url.strip():
+                return dict(state="ready", url=url.strip(), tokens=0)
+            return dict(state="failed", error="视频生成完成但未返回有效下载链接")
+        if status in ("queued", "pending", "running", "in_progress", "processing", "submitted"):
+            return dict(state="running")
+        error = body.get("error")
+        message = error.get("message") if isinstance(error, dict) else error
+        return dict(state="failed", error=message or body.get("message") or "视频生成失败")
     if protocol == "happywan":
         res = await client.get(f"{root}/api/v1/tasks/{quote(task_id, safe='')}", headers=headers)
         res.raise_for_status()
@@ -148,15 +227,22 @@ async def download_mp4(client, url: str) -> str:
     parts = urlsplit(url or "")
     if parts.scheme not in {"http", "https"} or not parts.hostname:
         raise ValueError("Invalid video URL")
-    raw = bytearray()
-    async with client.stream("GET", url, follow_redirects=True, timeout=30.0) as res:
-        res.raise_for_status()
-        async for chunk in res.aiter_bytes(65536):
-            if len(raw) + len(chunk) > MAX_VIDEO_BYTES:
-                raise ValueError("Video too large")
-            raw.extend(chunk)
-        if len(raw) <= 4 or not (b"ftyp" in raw[:32] or res.headers.get("content-type", "").startswith("video/")):
-            raise ValueError("Invalid MP4")
+    timeout = httpx.Timeout(90.0, connect=10.0)
+    for attempt in range(2):
+        raw = bytearray()
+        try:
+            async with client.stream("GET", url, follow_redirects=True, timeout=timeout) as res:
+                res.raise_for_status()
+                async for chunk in res.aiter_bytes(65536):
+                    if len(raw) + len(chunk) > MAX_VIDEO_BYTES:
+                        raise ValueError("Video too large")
+                    raw.extend(chunk)
+                if len(raw) <= 4 or not (b"ftyp" in raw[:32] or res.headers.get("content-type", "").startswith("video/")):
+                    raise ValueError("Invalid MP4")
+            break
+        except httpx.TransportError:
+            if attempt:
+                raise
     return await asyncio.to_thread(_persist_mp4, raw)
 
 
@@ -173,7 +259,7 @@ class VideoJob:
 
     def record(self, error=None, tokens=0):
         telemetry.record_event(
-            self.cfg, kind="video", provider_url=gemini_root(self.cfg) or "offline", model=self.cfg.video_model,
+            self.cfg, kind="video", provider_url=video_root(self.cfg) or "offline", model=self.cfg.video_model,
             status="error" if error else "ok", latency_ms=round((perf_counter() - self.started) * 1000),
             prompt_tokens=self.prompt_tokens, completion_tokens=tokens, user_id=self.user_id,
             session_id=self.session_id, character_id=self.character_id, error_detail=error)
@@ -237,7 +323,7 @@ class VideoJob:
                 for _ in range(MAX_POLLS):
                     await asyncio.sleep(POLL_INTERVAL_SECONDS)
                     try:
-                        result = await query_gateway_video(client, gemini_root(self.cfg), image_key(self.cfg),
+                        result = await query_gateway_video(client, video_root(self.cfg), image_key(self.cfg),
                                                            protocol, task_id)
                     except httpx.TransportError:
                         continue

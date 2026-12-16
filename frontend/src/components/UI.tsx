@@ -1,6 +1,7 @@
+import Link from "next/link";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { X, Feather, LoaderCircle, GitBranch, Trash2, Check, BookOpen } from "lucide-react";
-import { playUrl, rawBase } from "@/lib/api";
+import { assetUrl, basePath, playUrl, rawBase } from "@/lib/api";
 import type { Character, SessionRow } from "@/lib/types";
 
 export function Logo() {
@@ -17,6 +18,7 @@ export function Loading() {
 export function Modal({
   title,
   children,
+  footer,
   close,
   kind = "",
   busy = false,
@@ -24,6 +26,7 @@ export function Modal({
 }: {
   title: string;
   children: ReactNode;
+  footer?: ReactNode;
   close: () => void;
   kind?: string;
   busy?: boolean;
@@ -62,8 +65,48 @@ export function Modal({
             {error}
           </p>
         )}
+        {footer && <footer className="modal-footer">{footer}</footer>}
       </div>
     </dialog>
+  );
+}
+
+export function ConfirmModal({
+  title,
+  message,
+  confirmLabel = "确认删除",
+  danger = true,
+  busy = false,
+  onConfirm,
+  close,
+}: {
+  title: string;
+  message: string;
+  confirmLabel?: string;
+  danger?: boolean;
+  busy?: boolean;
+  onConfirm: () => void;
+  close: () => void;
+}) {
+  return (
+    <Modal title={title} close={close} busy={busy}>
+      <div className="stack">
+        <p className="text-sm leading-relaxed text-zinc-200">{message}</p>
+        <div className="flex justify-end gap-2 pt-2">
+          <button type="button" className="secondary" disabled={busy} onClick={close}>
+            取消
+          </button>
+          <button
+            type="button"
+            className={danger ? "rose" : "primary"}
+            disabled={busy}
+            onClick={onConfirm}
+          >
+            {confirmLabel}
+          </button>
+        </div>
+      </div>
+    </Modal>
   );
 }
 
@@ -72,37 +115,55 @@ export function HistoryList({ rows, activeId, onDelete }: {
   activeId?: string;
   onDelete?: (sid: string) => void;
 }) {
+  const [confirmingId, setConfirmingId] = useState<string>();
   if (!rows.length) return <p className="muted">还没有开场的故事。在探索页选择一位角色入戏吧。</p>;
   return (
     <div className="stack">
       {rows.map((row) => (
-        <div key={row.id} className="flex items-center gap-2">
-          <a
-            className="option flex min-w-0 flex-1 items-center gap-3"
-            href={playUrl(row.id)}
-            aria-current={row.id === activeId ? "page" : undefined}
-          >
-            {row.parent_session_id ? <GitBranch /> : <BookOpen />}
-            <div className="min-w-0 flex-1">
-              <strong>
-                {row.character_name} · {row.parent_session_id ? "平行分支" : "主线"}
-              </strong>
-              <p className="truncate">{row.title}</p>
-              <small>
-                {new Date(row.updated_at).toLocaleString("zh-CN")} · 第 {row.turn_count} 轮{" "}
-                {row.chapter_completed && " · 已破冰"}
-              </small>
+        <div key={row.id} className="space-y-2">
+          <div className="flex items-center gap-2">
+            <Link
+              className="option flex min-w-0 flex-1 items-center gap-3"
+              href={playUrl(row.id)}
+              aria-current={row.id === activeId ? "page" : undefined}
+            >
+              {row.parent_session_id ? <GitBranch /> : <BookOpen />}
+              <div className="min-w-0 flex-1">
+                <strong>
+                  {row.character_name} · {row.parent_session_id ? "平行分支" : "主线"}
+                </strong>
+                <p className="truncate">{row.title}</p>
+                <small>
+                  {new Date(row.updated_at).toLocaleString("zh-CN")} · 第 {row.turn_count} 轮{" "}
+                  {row.chapter_completed && " · 已破冰"}
+                </small>
+              </div>
+              {row.id === activeId && <Check />}
+            </Link>
+            {onDelete && (
+              <button className="icon shrink-0 hover:text-rose-300" title="删除故事线"
+                aria-label={"删除故事线 " + row.title}
+                onClick={() => setConfirmingId(confirmingId === row.id ? undefined : row.id)}>
+                <Trash2 size={16} />
+              </button>
+            )}
+          </div>
+          {onDelete && confirmingId === row.id && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-400/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-100">
+              <span>确定删除「{row.title}」及其全部消息、手记和相册记录？独立分支将保留。</span>
+              <div className="ml-auto flex gap-2">
+                <button type="button" className="px-2 py-1 text-zinc-300" onClick={() => setConfirmingId(undefined)}>
+                  取消
+                </button>
+                <button type="button" className="rounded-lg bg-rose-600 px-2.5 py-1 text-white hover:bg-rose-500!"
+                  onClick={() => {
+                    setConfirmingId(undefined);
+                    onDelete(row.id);
+                  }}>
+                  确认删除
+                </button>
+              </div>
             </div>
-            {row.id === activeId && <Check />}
-          </a>
-          {onDelete && (
-            <button className="icon shrink-0 hover:text-rose-300" title="删除故事线"
-              aria-label={"删除故事线 " + row.title} onClick={() => {
-                if (confirm("确定删除「" + row.title + "」及其全部消息、手记和相册记录？独立分支将保留。"))
-                  onDelete(row.id);
-              }}>
-              <Trash2 size={16} />
-            </button>
           )}
         </div>
       ))}
@@ -113,8 +174,8 @@ export function HistoryList({ rows, activeId, onDelete }: {
 export function safeImage(src: string) {
   const value = src.trim();
   if (/^\/api\/uploads\/(?:card_[a-f0-9]{32}\.png|photo_[a-f0-9]{32}\.(?:png|jpg|webp)|video_[a-f0-9]{32}\.mp4)$/.test(value))
-    return rawBase + value;
-  if (/^\/char_[a-z0-9_-]+\.webp$/.test(value)) return value;
+    return (rawBase || basePath) + value;
+  if (/^\/(char_|scene_)[a-z0-9_-]+\.webp$/.test(value)) return assetUrl(value);
   if (/^<svg[\s>]/i.test(value)) return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(value);
   return /^(data:image\/|https?:\/\/)/i.test(value) ? value : undefined;
 }
@@ -133,6 +194,7 @@ export function Picture({
   const [failed, setFailed] = useState("");
   if (failed === src && fallback && fallback !== src)
     return <Picture src={fallback} className={className} alt={alt} />;
+  if (failed === src && !alt) return null;
   if (failed === src) return <span className="muted">图片暂不可用</span>;
   return (
     // eslint-disable-next-line @next/next/no-img-element
@@ -148,7 +210,10 @@ export function Picture({
 
 export const illustrated = (c: Character) =>
   c.is_builtin &&
-  ["char_luchenzhou", "char_xielin", "char_kael", "char_shenqichi", "char_peijinxue", "char_eve"].includes(c.id);
+  [
+    "char_luchenzhou", "char_xielin", "char_kael", "char_shenqichi", "char_peijinxue", "char_eve",
+    "char_xusi", "char_linzhixia", "char_guhuaijin", "char_suwanyin", "char_xiewuwang", "char_baili",
+  ].includes(c.id);
 async function localCard(id: string, file?: File): Promise<Blob | undefined> {
   const db = await new Promise<IDBDatabase>((resolve, reject) => {
     const open = indexedDB.open("velvet-art", 1);
@@ -198,7 +263,7 @@ export function Portrait({ character: c, className = "", animated = false }: {
     };
   }, [c.id, raw, uploaded]);
   const image =
-    uploaded || (local?.id === c.id ? local.url : illustrated(c) && raw ? "/" + c.id + ".webp" : source);
+    uploaded || (local?.id === c.id ? local.url : illustrated(c) && raw ? assetUrl("/" + c.id + ".webp") : source);
   const video = animated && safeImage(c.cover_video_url || "");
   return (
     <>
