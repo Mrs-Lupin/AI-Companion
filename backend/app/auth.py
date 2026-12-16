@@ -1,14 +1,20 @@
 """Account credentials, revocable sessions and HTTP access checks."""
+import asyncio
 import hashlib
 import hmac
 import os
+import re
 import secrets
+import smtplib
+import ssl
+from email.message import EmailMessage
 from datetime import datetime, timedelta
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, Request
 
-from . import db
+from . import config, db
+from .services import wallet_service
 from .seed_data import PERSONAS
 
 TOKEN_TTL_DAYS = 30
@@ -51,8 +57,7 @@ def issue_token(conn, user_id: str) -> str:
 
 
 def public_user(row: dict) -> dict:
-    return {k: row[k] for k in ("id", "username", "display_name", "role", "created_at")}
-
+    return wallet_service.enrich_public_user(row)
 
 def _claim_legacy(conn, user_id):
     conn.execute("UPDATE sessions SET user_id=? WHERE user_id IS NULL", (user_id,))
@@ -65,27 +70,129 @@ def _claim_legacy(conn, user_id):
                     AND NOT EXISTS (SELECT 1 FROM personas WHERE user_id IS NULL AND is_default=1)""")
 
 
-def register(username: str, password: str, display_name: str | None = None):
+def _enabled(row):
+    if row["is_disabled"]:
+        raise HTTPException(403, "该账号已被管理员停用")
+
+
+def _create_user(conn, username, password_hash, display_name, email, verified=False):
+    first = conn.execute("SELECT 1 FROM users LIMIT 1").fetchone() is None
+    now = db.now()
+    row = dict(id=db.uid("user"), username=username, display_name=display_name or username,
+               password_hash=password_hash, role="admin" if first else "user", created_at=now,
+               email=email, email_verified=verified, is_disabled=False, last_active_at=now)
+    db.insert(conn, "users", row)
+    wallet_service.grant_signup_bonus(conn, row)
+    if first:
+        _claim_legacy(conn, row["id"])
+    return row
+
+
+def register(username: str, password: str, display_name: str | None = None, email: str | None = None):
     password_hash = hash_password(password)
+    email = email.lower() if email else None
     with db.connect(write=True) as conn:
-        first = conn.execute("SELECT 1 FROM users LIMIT 1").fetchone() is None
         if conn.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
             raise HTTPException(409, "该用户名已被注册")
-        row = dict(id=db.uid("user"), username=username, display_name=display_name or username,
-                   password_hash=password_hash, role="admin" if first else "user", created_at=db.now())
-        db.insert(conn, "users", row)
-        if first:
-            _claim_legacy(conn, row["id"])
+        if email and conn.execute("SELECT 1 FROM users WHERE LOWER(email)=?", (email,)).fetchone():
+            raise HTTPException(409, "该邮箱已被绑定")
+        row = _create_user(conn, username, password_hash, display_name, email)
         return issue_token(conn, row["id"]), public_user(row)
+
+
+def _sign_in(conn, uid, **changes):
+    row = db.get(conn, "users", uid)
+    _enabled(row)
+    changes["last_active_at"] = db.now()
+    db.update(conn, "users", uid, changes)
+    return issue_token(conn, uid), public_user(row | changes)
 
 
 def login(username: str, password: str):
     with db.connect() as conn:
-        row = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+        row = conn.execute("SELECT * FROM users WHERE username=? OR LOWER(email)=?",
+                           (username, username.lower())).fetchone()
     if not row or not verify_password(password, row["password_hash"]):
         raise HTTPException(401, "用户名或密码错误")
     with db.connect(write=True) as conn:
-        return issue_token(conn, row["id"]), public_user(row)
+        return _sign_in(conn, row["id"])
+
+
+def _send_smtp(cfg, email, code):
+    message = EmailMessage()
+    message["Subject"] = "Velvet 登录验证码"
+    message["From"] = cfg.smtp_from or cfg.smtp_user
+    message["To"] = email
+    message.set_content(f"你的 Velvet 登录验证码为 {code}，10 分钟内有效。请勿转发。如非本人操作，请忽略。")
+    message.add_alternative(f"<p>你的 Velvet 登录验证码</p><h2>{code}</h2>"
+                            "<p>10 分钟内有效，请勿转发。如非本人操作，请忽略。</p>", subtype="html")
+    context = ssl.create_default_context()
+    secure = cfg.smtp_port == 465
+    server = (smtplib.SMTP_SSL(cfg.smtp_host, cfg.smtp_port, timeout=10, context=context)
+              if secure else smtplib.SMTP(cfg.smtp_host, cfg.smtp_port, timeout=10))
+    with server:
+        if not secure:
+            server.starttls(context=context)
+        server.login(cfg.smtp_user, cfg.smtp_password)
+        server.send_message(message, to_addrs=[email])
+
+
+async def send_email_code(email, *, preview):
+    email = email.lower()
+    cfg = config.settings()
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    cid = db.uid("code")
+    # Reserve the cooldown transactionally, then release the lock before SMTP.
+    with db.connect(write=True) as conn:
+        now = db.now()
+        created = datetime.fromisoformat(now)
+        last = conn.execute("SELECT created_at FROM email_codes WHERE email=? ORDER BY created_at DESC LIMIT 1",
+                            (email,)).fetchone()
+        if last and created - datetime.fromisoformat(last[0]) < timedelta(seconds=60):
+            raise HTTPException(429, "验证码发送过于频繁，请 60 秒后再试")
+        preview = preview or conn.execute("SELECT 1 FROM users LIMIT 1").fetchone() is None
+        conn.execute("UPDATE email_codes SET used_at=?, code_preview=NULL WHERE email=? AND used_at IS NULL",
+                     (now, email))
+        db.insert(conn, "email_codes", dict(id=cid, email=email, created_at=now,
+                  code_hash=token_digest(email + ":" + code), code_preview=None if cfg.smtp_configured else code,
+                  expires_at=(created + timedelta(minutes=10)).isoformat(timespec="microseconds")))
+    if cfg.smtp_configured:
+        try:
+            await asyncio.to_thread(_send_smtp, cfg, email, code)
+        except (OSError, ValueError, smtplib.SMTPException) as exc:
+            with db.connect(write=True) as conn:
+                conn.execute("DELETE FROM email_codes WHERE id=?", (cid,))
+            raise HTTPException(502, "邮件发送失败，请检查 SMTP 配置或稍后重试") from exc
+        return dict(delivery="smtp")
+    return dict(delivery="local_preview", dev_code=code if preview else None)
+
+
+def verify_email_login(email, code, display_name=None):
+    email = email.lower()
+    with db.connect(write=True) as conn:
+        now = db.now()
+        row = conn.execute("""SELECT * FROM email_codes WHERE email=? AND purpose='login'
+                              AND used_at IS NULL AND expires_at>? ORDER BY created_at DESC LIMIT 1""",
+                           (email, now)).fetchone()
+        if row and row["attempts"] >= 5:
+            raise HTTPException(429, "验证码错误次数过多，请重新获取")
+        if row and hmac.compare_digest(row["code_hash"], token_digest(email + ":" + code)):
+            conn.execute("UPDATE email_codes SET used_at=?, code_preview=NULL WHERE id=?", (now, row["id"]))
+            existing = conn.execute("SELECT id FROM users WHERE LOWER(email)=?", (email,)).fetchone()
+            if existing:
+                return _sign_in(conn, existing["id"], email_verified=True)
+            prefix = email.split("@")[0]
+            stem = re.sub(r"[^\w.-]", "_", prefix)[:26]
+            username = stem if len(stem) >= 3 else stem + "_" + secrets.token_hex(2)
+            while conn.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
+                username = stem + "_" + secrets.token_hex(2)
+            user = _create_user(conn, username, hash_password(secrets.token_urlsafe(32)),
+                                display_name or prefix[:60], email, verified=True)
+            return issue_token(conn, user["id"]), public_user(user)
+        if row:
+            conn.execute("UPDATE email_codes SET attempts=attempts+1 WHERE id=?", (row["id"],))
+    # Exit the transaction normally so failed attempts survive the error response.
+    raise HTTPException(401, "验证码错误或已过期")
 
 
 def extract_raw_token(request: Request) -> str | None:
@@ -108,7 +215,9 @@ def optional_user(request: Request) -> dict | None:
     with db.connect() as conn:
         row = conn.execute("""SELECT u.* FROM auth_sessions a JOIN users u ON u.id=a.user_id
                               WHERE a.token_hash=? AND a.expires_at>?""", (token_digest(raw), db.now())).fetchone()
-        return public_user(row) if row else None
+        if row:
+            _enabled(row)
+            return public_user(db.decode(row))
 
 
 def require_user(user: Annotated[dict | None, Depends(optional_user)]) -> dict:

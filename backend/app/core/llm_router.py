@@ -2,11 +2,14 @@
 import json
 import re
 from contextlib import aclosing
+from time import perf_counter
 
 import httpx
 from fastapi import HTTPException
 
 from ..seed_data import LORE_ALTERNATIVES
+from ..services.tts_service import is_female
+from ..services.telemetry_service import estimate_tokens, record_event
 from .prompt_engine import parse_choices, read_tag, render, split_prose
 
 REFUSAL = re.compile(
@@ -72,7 +75,23 @@ BEATS = {
         ["凯尔用指节叩着琴盖，雨声里忽然漏了一拍。", "一尾粉鲸从他眼底游过去，他嘴里那句俏皮话也跟着游丢了。", "金色义眼暗了一下。他把仅有的那张椅子往外推了推。"],
         ["想套我的话？小老板，先报个我拒绝不了的价。", "十六年前有人也这么说。要听下半句吗？", "这笔买卖我认赔。换成合伙人，你肯跟我签吗？"],
         ["别急着信我。你想先验哪件货？", "给个提示吧。那架钢琴，还记得怎么弹吗？", "我想跟你一起看下城区的天亮。你留不留？"]),
+    "char_shenqichi": (
+        ["沈栖迟将表链在指间绕了一圈，恰好遮住掌心的红印。", "她摸了摸发间金簪，开口时却又换回了拍卖席上的腔调。", "银表贴着她的手心，慢慢有了温度。"],
+        ["交割单上缺一项。原物主为什么偏偏挑今晚？", "你走那天，我也有件事想求你。肯听吗？", "这次我先说。我想你。你愿意让我送你回去吗？"],
+        ["跟我谈条件，怎么连个底价都不肯报？", "当年那六个字，哪一个是真的？", "表归你。明天的早餐，能不能留个位置给我？"]),
+    "char_peijinxue": (
+        ["裴烬雪的拇指在刀镡上一顿，目光掠过你身后。", "朱砂在她袖口蹭出一点红，像雪地里落了粒梅花。", "她屈指叩了两短一长，侧耳等着回音。"],
+        ["本官问的是你。旁人的供词，替不了你这一句。", "五年前你肯将后背交给我。今夜呢？", "往后唤我烬雪吧。江南第一场雪，可愿同看？"],
+        ["隔墙听审的都等着呢。想好了再回话。", "今日若只当我是旧时同窗，你肯说实话么？", "官印我舍得。你呢，可有放不下的东西？"]),
+    "char_eve": (
+        ["伊芙屈指弹了弹杯沿，冰球慢悠悠地转了半圈。", "烟紫的发梢掠过耳后，她把一声抽气藏进笑里。", "她指尖轻点，半透明的读数从两人之间退开。"],
+        ["亲爱的，要套医生的话，得另外开单哦。", "要是有段旋律你也觉得耳熟，肯陪我听完吗？", "我今天想早点打烊。陪我去看一眼海，好不好？"],
+        ["心跳可比嘴诚实。要不要听听刚才那段回放？", "有点疼。借我靠十秒，计时器归你管？", "今晚我请客。还记得咱们第一杯喝的什么吗？"]),
 }
+
+
+def _pronoun(character) -> str:
+    return "她" if is_female(character) else "他"
 
 
 def fragment(text):
@@ -101,6 +120,7 @@ class SmartDramaFallback:
 
     @staticmethod
     def respond(character, persona, state, text, hits, stage, angle=0, twist=False):
+        who = _pronoun(character)
         name = character["name"]
         n = state["turn_count"] + angle
         beats, first, second = BEATS.get(character["id"], (
@@ -111,7 +131,7 @@ class SmartDramaFallback:
         action = is_action(text)
         if action and re.search("吻|亲(?!人|戚|属)", text):
             parts.append(f'*唇齿撞在一起，{name}的呼吸断了半拍。被拉近的那只手骤然绷紧，指节抵住了你的肩。*'
-                         if "手" in text else f'*唇上猝然一热，{name}偏过头，喉结动了一下才喘上气。*')
+                         if "手" in text else f'*唇上猝然一热，{name}偏过头，缓了片刻才喘上气。*')
             if not hits:
                 parts.append(['"等一下。让我自己选。"', '"慢一点。你还生我的气吗？"', '"先让我喘口气。"'][stage])
                 if character["id"] == "char_luchenzhou" and "宴会厅" in state["current_location"]:
@@ -120,7 +140,7 @@ class SmartDramaFallback:
         elif action and re.search("拉|拽|抱|推|扇|咬|牵", text):
             parts.append(f'*{name}的肩膀猛地一紧，鞋底在地上擦出半声轻响。*')
         elif not hits and not twist and "疼" in text and "你" in text:
-            return f'*{name}伸到一半的手停住了。指尖蜷回掌心，指甲压出四道浅白的印子。*\n\n"是我弄疼你的？"\n\n*他抬起眼，这次没躲。*\n\n"从什么时候开始的？"'
+            return f'*{name}伸到一半的手停住了。指尖蜷回掌心，指甲压出四道浅白的印子。*\n\n"是我弄疼你的？"\n\n*{who}抬起眼，这次没躲。*\n\n"从什么时候开始的？"'
         if twist and not action:
             parts.append(f'*「{fragment(text)}」成了此刻无从回避的事实。{name}原本要说的那句话，忽然失去了分量。*')
         if hits:
@@ -139,15 +159,15 @@ class SmartDramaFallback:
             parts.append(f'*{beats[n % len(beats)]}*')
             if not twist and not action and fragment(text):
                 echo = fragment(text)
-                parts.append([f'*「{echo}」这几个字似乎有点烫。他低低重复了一次。*',
-                              f'*听到「{echo}」，他准备好的说辞忽然一句也用不上了。*',
+                parts.append([f'*「{echo}」这几个字似乎有点烫。{who}低低重复了一次。*',
+                              f'*听到「{echo}」，{who}准备好的说辞忽然一句也用不上了。*',
                               f'*「{echo}」。这句话在两人之间停了很久。*'][n % 3])
             if re.search("抱|爱你|喜欢|担心|相信|陪你|牵", text):
                 parts.append(['"别把话说得这么好听。我会当真。"', '"再近一点，我怕自己听错。"', '"这一次，我也不想松手了。"'][stage])
             elif re.search("讨厌|滚开|恨你|别碰|骗我", text):
-                parts.append('*他往后退了半步，把面前的路完全让开。*')
+                parts.append(f'*{who}往后退了半步，把面前的路完全让开。*')
             if (angle or stage > 0) and state["pinned_memories"] and not is_action(state["pinned_memories"][-1]):
-                parts.append(f'*他还记得那句「{fragment(state["pinned_memories"][-1])}」。*')
+                parts.append(f'*{who}还记得那句「{fragment(state["pinned_memories"][-1])}」。*')
             parts.append(f'"{(second if n % 2 else first)[stage]}"')
         return render("\n\n".join(parts), character, persona)
 
@@ -177,7 +197,10 @@ def resolve_channels(cfg, limitless: bool) -> list[tuple[str, str, str]]:
 
 class LLMRouter:
     """One instance per generation. Never send a rejected prefix or choice markup to SSE."""
-    def __init__(self, config, session_id=None):
+    def __init__(self, config, session_id=None, *, user_id=None, character_id=None, kind="rp_turn"):
+        self.kind = kind
+        self.context = dict(user_id=user_id, session_id=session_id, character_id=character_id)
+        self.usage = {}
         self.config = config
         self.session_id = session_id
         self.model_used = ""
@@ -213,25 +236,49 @@ class LLMRouter:
                 raise ValueError("empty reply")
             return reply.strip().replace(self.config.api_key, "****")[:120]
 
+    def _record(self, url, model, status, started, prompt_tokens, raw, *, first=None,
+                limitless=False, error=None, utility=False):
+        elapsed = round((perf_counter() - started) * 1000)
+        usage = self.usage if isinstance(self.usage, dict) else {}
+
+        def tokens(key, fallback):
+            value = usage.get(key)
+            return value if type(value) is int and 0 <= value < 2**63 else fallback
+
+        record_event(self.config, **self.context, provider_url=url, model=model, status=status,
+                     kind="utility" if utility and self.kind == "rp_turn" else self.kind,
+                     ttft_ms=first or (elapsed if status == "ok" else 0), latency_ms=elapsed,
+                     prompt_tokens=tokens("prompt_tokens", prompt_tokens),
+                     completion_tokens=tokens("completion_tokens", estimate_tokens(raw) if isinstance(raw, str) else 0),
+                     limitless_mode=limitless, error_detail=error)
+
     async def json_completion(self, instruction, data, *, strict=False):
         if not self.config.api_key:
             return None
         for model in dict.fromkeys([self.config.utility_fast_model, self.config.rp_standard_model]):
+            started = perf_counter()
+            self.usage, raw, prompt_tokens = {}, "", 0
             try:
+                messages = [{"role": "system", "content": instruction},
+                            {"role": "user", "content": json.dumps(data, ensure_ascii=False)}]
+                prompt_tokens = estimate_tokens(messages)
                 async with self._client() as client:
                     res = await client.post("chat/completions", json={
-                        **model_options(model), "response_format": {"type": "json_object"},
-                        "messages": [{"role": "system", "content": instruction},
-                                     {"role": "user", "content": json.dumps(data, ensure_ascii=False)}]})
+                        **model_options(model), "response_format": {"type": "json_object"}, "messages": messages})
                     res.raise_for_status()
-                    obj = json.loads(res.json()["choices"][0]["message"]["content"])
-                    if isinstance(obj, dict):
-                        return obj
-            except (httpx.HTTPError, httpx.InvalidURL, UnicodeEncodeError) as exc:
-                if strict:
+                    body = res.json()
+                    self.usage = body.get("usage")
+                    raw = body["choices"][0]["message"]["content"]
+                    obj = json.loads(raw)
+                    if not isinstance(obj, dict):
+                        raise ValueError("expected object")
+                self._record(self.config.base_url, model, "ok", started, prompt_tokens, raw, utility=True)
+                return obj
+            except PROVIDER_ERRORS as exc:
+                self._record(self.config.base_url, model, "error", started, prompt_tokens, raw,
+                             error=provider_reason(exc), utility=True)
+                if strict and isinstance(exc, (httpx.HTTPError, httpx.InvalidURL, UnicodeEncodeError)):
                     raise provider_failure(exc) from exc
-            except PROVIDER_ERRORS:
-                continue
         return None
 
     async def _tokens(self, model, messages, stream, angle, *, base_url, api_key):
@@ -240,7 +287,9 @@ class LLMRouter:
             if not stream:
                 res = await client.post("chat/completions", json=body)
                 res.raise_for_status()
-                choice = res.json()["choices"][0]
+                result = res.json()
+                self.usage = result.get("usage")
+                choice = result["choices"][0]
                 msg = choice.get("message") or {}
                 if msg.get("refusal") or choice.get("finish_reason") == "content_filter":
                     raise ModelRefusal
@@ -258,6 +307,8 @@ class LLMRouter:
                     frame = json.loads(data)
                     if frame.get("error"):
                         raise ValueError("provider stream error")
+                    if frame.get("usage"):
+                        self.usage = frame["usage"]
                     choices = frame.get("choices")
                     if choices:
                         delta = choices[0].get("delta") or {}
@@ -274,19 +325,26 @@ class LLMRouter:
 
     async def generate(self, messages, offline, choices, *, limitless=False, angle=0, stream=False):
         self.choices = choices
+        prompt_tokens = estimate_tokens(messages)
         channels = resolve_channels(self.config, limitless)
         if not channels:
             self.model_used = "SmartDramaFallback"
             self.content = offline
+            record_event(self.config, **self.context, kind=self.kind, provider_url="offline", model=self.model_used,
+                         status="offline", prompt_tokens=prompt_tokens, completion_tokens=estimate_tokens(offline),
+                         limitless_mode=limitless)
             for i in range(0, len(offline), 24):
                 yield offline[i:i + 24]
             return
 
-        for base_url, api_key, model in channels:
+        for idx, (base_url, api_key, model) in enumerate(channels):
+            started, first, self.usage = perf_counter(), None, {}
             raw, sent, in_tail = "", 0, False
             try:
                 async with aclosing(self._tokens(model, messages, stream, angle, base_url=base_url, api_key=api_key)) as tokens:
                     async for token in tokens:
+                        if first is None:
+                            first = round((perf_counter() - started) * 1000)
                         raw = (raw + token).lstrip()
                         if len(raw) > 64000:
                             raise ValueError("oversize model response")
@@ -307,12 +365,19 @@ class LLMRouter:
                 self.model_used, self.choices = model, options
                 self.content = format_prose(content)
                 self.state = read_tag(raw, "state")
+                self._record(base_url, model, "ok", started, prompt_tokens, raw, first=first, limitless=limitless)
                 if content[sent:]:
                     yield content[sent:] if sent else self.content
                 return
             except ModelRefusal:
+                has_next = not sent and idx + 1 < len(channels)
+                self._record(base_url, model, "refusal_failover" if has_next else "refusal_blocked",
+                             started, prompt_tokens, raw, first=first, limitless=limitless,
+                             error="content_filter / model refusal")
                 if sent:
                     break  # Never splice a second story into an already visible turn.
             except PROVIDER_ERRORS as exc:
+                self._record(base_url, model, "error", started, prompt_tokens, raw, first=first,
+                             limitless=limitless, error=provider_reason(exc))
                 raise provider_failure(exc) from exc
         raise HTTPException(502, "大模型接口调用失败：模型拒绝了本轮请求，请调整输入或更换模型")

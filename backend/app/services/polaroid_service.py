@@ -1,20 +1,27 @@
 """Render the current scene with Gemini, FLUX, or a local illustration."""
+import asyncio
 import base64
 import re
 from html import escape
 from pathlib import Path
+from time import perf_counter
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
 
 from .. import config, db
 from ..core.llm_router import LLMRouter, PROVIDER_ERRORS
+from .telemetry_service import record_event
 
 # Ink, reflected light, accent, handwritten line, milestone inscription
 PALETTES = {
     "char_luchenzhou": ("#251529", "#ec804c", "#ffe1ab", "那碗汤凉了，明天我再煮。", "钥匙还在。今晚我等你敲门。"),
     "char_xielin": ("#0e1a31", "#407b9c", "#bfedf4", "这一页不入卷。", "这一次，签在你身边。"),
     "char_kael": ("#130f37", "#e93189", "#65f4fb", "留着抵房租，小老板。", "天亮了。合伙人，早啊。"),
+    "char_shenqichi": ("#10231f", "#3d9b82", "#ffe4b5", "表替你留着，利息另算。", "07号柜的钥匙，本来就只配了两把。"),
+    "char_peijinxue": ("#241016", "#c94a4a", "#ffd6a5", "此页供状，不入刑部档。", "五更过了。往后天高海阔，换我随你。"),
+    "char_eve": ("#19112b", "#9d4edd", "#72efdd", "这杯算诊金，下不为例。", "主回路都借你了，余生记得按时复诊。"),
 }
 
 
@@ -63,13 +70,43 @@ async def direct(config, character, session, scene, finale):
               f"{session['current_location']}，{session['character_outfit']}，{session['current_mood']}。{scene[:180]}")
     # Gemini accepts the original scene directly, including the Chinese dialogue.
     if image_key(config) and config.api_key and not gemini_root(config):
-        obj = await LLMRouter(config, session_id=session["id"]).json_completion(
+        obj = await LLMRouter(config, session["id"], user_id=session.get("user_id"),
+                              character_id=character["id"], kind="image_prompt").json_completion(
             'Visual director: turn the scene into a concise English FLUX portrait prompt. Keep the adult '
             'subject, outfit, location, color and lighting. No typography. Return JSON {"prompt":"..."}.',
             {"scene": prompt})
         if obj and isinstance(obj.get("prompt"), str) and obj["prompt"].strip():
             return obj["prompt"][:1600]
     return prompt
+
+
+def _save_photo(mime: str, raw_b64: str) -> str | None:
+    if not isinstance(raw_b64, str) or len(raw_b64) > 13_333_336:
+        return None
+    try:
+        raw = base64.b64decode(raw_b64, validate=True)
+    except ValueError:
+        return None
+    if not 0 < len(raw) <= 10_000_000:
+        return None
+    if mime == "image/png" and raw.startswith(b"\x89PNG"):
+        ext = "png"
+    elif mime == "image/jpeg" and raw.startswith(b"\xff\xd8"):
+        ext = "jpg"
+    elif mime == "image/webp" and raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
+        ext = "webp"
+    else:
+        return None
+    dest = config.uploads_dir() / f"photo_{uuid4().hex}.{ext}"
+    temp = dest.with_suffix(".tmp")
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        temp.write_bytes(raw)
+        temp.replace(dest)
+    except OSError:
+        temp.unlink(missing_ok=True)
+        return None
+    return f"/api/uploads/{dest.name}"
 
 
 async def gemini_image(client, root, model, key, prompt, character):
@@ -90,9 +127,8 @@ async def gemini_image(client, root, model, key, prompt, character):
         inline = part.get("inlineData") or {}
         data = inline.get("data")
         mime = inline.get("mimeType") or "image/jpeg"
-        if (isinstance(data, str) and 0 < len(data) < 12_000_000
-                and mime in {"image/jpeg", "image/png", "image/webp"}):
-            return f"data:{mime};base64,{data}"
+        if url := await asyncio.to_thread(_save_photo, mime, data):
+            return url
     return None
 
 
@@ -116,11 +152,11 @@ async def cloud(config, prompt, character):
             if url and urlsplit(url).scheme in {"https", "http"} and urlsplit(url).hostname:
                 return url
             payload = data.get("b64_json")
-            if payload and len(payload) < 12_000_000:
+            if isinstance(payload, str) and payload:
                 prefix = base64.b64decode(payload[:16], validate=True)
-                kind = "png" if prefix.startswith(b"\x89PNG") else "jpeg" if prefix.startswith(b"\xff\xd8") else None
-                if kind:
-                    return f"data:image/{kind};base64,{payload}"
+                mime = ("image/png" if prefix.startswith(b"\x89PNG") else
+                        "image/webp" if prefix.startswith(b"RIFF") else "image/jpeg")
+                return await asyncio.to_thread(_save_photo, mime, payload)
     except PROVIDER_ERRORS:
         pass
     return None
@@ -135,6 +171,17 @@ def illustration(cid, palette, stamp, note, finale, turn):
         detail += f'<path d="M0 280Q140 160 204 215T430 205Q300 320 97 261L39 318Z" fill="{glow}" opacity=".4"/>'
     elif cid == "char_xielin":
         detail = f'<g stroke="{glow}" stroke-width="4" fill="none"><circle cx="382" cy="251" r="168"/><path d="M382 99V251L272 132M0 473L173 340L272 440L480 290L640 404"/></g>'
+    elif cid == "char_shenqichi":
+        detail = (f'<g fill="none" stroke="{glow}" stroke-width="5"><path d="M36 32Q102 150 156 70" stroke-dasharray="6 4"/>'
+                  '<circle cx="156" cy="88" r="18"/><circle cx="156" cy="181" r="75"/><circle cx="156" cy="181" r="64" '
+                  'stroke-dasharray="3 30.5"/><path d="M173 222L156 181L173 234"/></g>')
+    elif cid == "char_peijinxue":
+        detail = (f'<g fill="{light}" stroke="{glow}" stroke-width="3"><path d="M79 432V216H122V432M531 382V152H568V382"/>'
+                  f'<path fill="{glow}" d="M100 215Q65 198 108 139Q104 166 116 184Q126 203 100 215M550 151Q521 139 557 85Q551 109 564 123Q573 143 550 151"/></g>')
+    elif cid == "char_eve":
+        detail = (f'<g fill="none" stroke="{glow}" stroke-width="4"><circle cx="177" cy="172" r="107"/>'
+                  '<circle cx="177" cy="172" r="92"/><circle cx="177" cy="172" r="28"/>'
+                  '<path d="M0 172H90L110 145L129 196L144 172H320L351 132L372 197L398 81L426 246L460 172H640"/></g>')
     else:
         detail = "".join(f'<path d="M{x} 0v{y}" stroke="{glow}"/><circle cx="{x}" cy="{y}" r="8"/>'
                          for x, y in [(80, 202), (136, 157), (198, 116), (502, 145), (562, 219)])
@@ -160,8 +207,15 @@ async def make_moment(config, character, session, scene, custom_note=None, final
     note = custom_note or palette[4 if finale else 3]
     created = db.now()
     stamp = f"{session['current_location']} · {created[:10]} {created[11:16]} UTC"
+    started = perf_counter()
     prompt = await direct(config, character, session, scene, finale)
     image = await cloud(config, prompt, character)
+    root = gemini_root(config)
+    model = GEMINI_MODEL if root and not config.image_model.startswith("gemini-") else config.image_model
+    record_event(config, kind="polaroid", user_id=session.get("user_id"), session_id=session["id"], character_id=cid,
+                 provider_url=(root or config.image_base_url) if image else "offline",
+                 model=model if image else "SVG", status="ok" if image else "offline",
+                 latency_ms=round((perf_counter() - started) * 1000))
     if not image:
         image = illustration(cid, palette, stamp, note, finale, session["turn_count"])
     return dict(id=db.uid("photo"), session_id=session["id"], character_id=cid,

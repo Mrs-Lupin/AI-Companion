@@ -6,6 +6,13 @@ from ..core.lorebook import new_clues, secret_count
 
 
 MILESTONES = ("stage1_wavering", "stage2_devotion")
+OUTFIT_CHANGES = {
+    "char_shenqichi": {"旗袍": "深色羊绒披肩，丝质衬裙", "披肩": "墨绿丝绒高领旗袍，翡翠金簪"},
+    "char_peijinxue": {"护腕": "玄衣飞鱼服，腕间旧疤，腰佩绣春刀"},
+    "char_eve": {"目镜": "暗紫丝质露肩衬衣，紫金色眼眸"},
+}
+DEFAULT_OUTFIT_CHANGES = {"西装": "白衬衫，领口微松", "手套": "深蓝军校制服，露出手腕",
+                          "风衣": "黑色背心，金属耳扣", "外套": "浅色衬衫"}
 
 
 def stage_number(affection, secrets):
@@ -105,7 +112,10 @@ def advance(session, character, entries, hits, text, suggested=None):
     delta["current_mood"] = mood or ("欲言又止" if affection < 55 else "坦然，期待")
     locations = {"char_luchenzhou": ["露台", "花园", "宴会厅", "旧公寓"],
                  "char_xielin": ["审讯室", "档案室", "走廊", "医务室"],
-                 "char_kael": ["安全屋", "天台", "面馆", "电梯"]}
+                 "char_kael": ["安全屋", "天台", "面馆", "电梯"],
+                 "char_shenqichi": ["金库", "展厅", "露台", "藏品室"],
+                 "char_peijinxue": ["诏狱", "值房", "长街", "渡口"],
+                 "char_eve": ["诊疗室", "吧台", "后巷", "天台"]}
     for place in locations.get(character["id"], ["门外", "窗边", "走廊", "露台"]):
         if re.search(r"(?:去|走到|来到|走进|回到|前往|带我去).{0,4}" + place, text):
             delta["current_location"] = place
@@ -115,10 +125,13 @@ def advance(session, character, entries, hits, text, suggested=None):
                         r"([\w· -]{2,24})(?=[。！\n*，,]|$)", text)
     if arrival:
         delta["current_location"] = arrival[1].strip()
-    for item in ("西装", "手套", "风衣", "外套"):
-        if item in session["character_outfit"] and re.search(r"(?:脱下|脱掉|摘下|取下).{0,5}" + item, text):
-            delta["character_outfit"] = {"西装": "白衬衫，领口微松", "手套": "深蓝军校制服，露出手腕",
-                                         "风衣": "黑色背心，金属耳扣", "外套": "浅色衬衫"}[item]
+    removals = OUTFIT_CHANGES.get(character["id"], DEFAULT_OUTFIT_CHANGES)
+    outfit = session["character_outfit"]
+    if character["id"] == "char_shenqichi" and re.search(r"披上.{0,5}披肩", text) and "披肩" not in outfit:
+        delta["character_outfit"] = outfit + "，深色羊绒披肩"
+    for item, replacement in removals.items():
+        if item in outfit and re.search(r"(?:脱下|脱掉|摘下|取下|解下|卸下)[^，。！？]{0,8}" + item, text):
+            delta["character_outfit"] = replacement
     if re.search("穿回|重新戴上|穿上外套", text):
         delta["character_outfit"] = character["initial_outfit"]
     for field, target in (("mood", "current_mood"), ("location", "current_location"), ("outfit", "character_outfit")):

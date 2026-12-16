@@ -12,7 +12,28 @@ class Request(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
+Email = Annotated[str, StringConstraints(strip_whitespace=True, max_length=120,
+                                        pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")]
+
+
+class EmailCodeRequest(Request):
+    email: Email
+
+
+class EmailCodeSent(BaseModel):
+    ok: bool = True
+    delivery: Literal["smtp", "local_preview"]
+    expires_in: int = 600
+    dev_code: str | None = None
+
+
+class EmailVerifyLogin(EmailCodeRequest):
+    code: str = Field(pattern=r"^[0-9]{6}$")
+    display_name: str | None = Field(None, min_length=1, max_length=60)
+
+
 class AuthRegister(Request):
+    email: Email | None = None
     username: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=32,
                                                pattern=r"^[\w\u4e00-\u9fff.-]+$")]
     password: Annotated[str, StringConstraints(strip_whitespace=False, min_length=6, max_length=128)]
@@ -20,11 +41,19 @@ class AuthRegister(Request):
 
 
 class AuthLogin(Request):
-    username: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
+    username: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
     password: Annotated[str, StringConstraints(strip_whitespace=False, min_length=1, max_length=128)]
 
 
 class PublicUser(BaseModel):
+    credits: int
+    vip_expires_at: str | None
+    is_vip: bool
+    checked_in_today: bool
+    email: str | None
+    email_verified: bool
+    is_disabled: bool
+    last_active_at: str | None
     id: str
     username: str
     display_name: str
@@ -48,6 +77,11 @@ class BookmarksResponse(BaseModel):
 
 
 class SettingsPatch(Request):
+    smtp_host: str | None = Field(None, max_length=255)
+    smtp_port: int | None = Field(None, ge=1, le=65535)
+    smtp_user: str | None = Field(None, max_length=255)
+    smtp_password: str | None = Field(None, max_length=2048)
+    smtp_from: str | None = Field(None, max_length=255)
     api_key: str | None = Field(None, max_length=2048)
     clear_api_key: bool = False
     base_url: Text | None = None
@@ -61,6 +95,8 @@ class SettingsPatch(Request):
     image_api_key: str | None = Field(None, max_length=2048)
     image_base_url: Text | None = None
     image_model: Label | None = None
+    video_model: Label | None = None
+    video_audio: bool | None = None
 
     @field_validator("base_url", "limitless_base_url", "image_base_url")
     @classmethod
@@ -87,6 +123,13 @@ class SettingsTestResponse(BaseModel):
 
 
 class PublicSettings(BaseModel):
+    smtp_host: str
+    smtp_port: int
+    smtp_user: str
+    smtp_from: str
+    has_smtp_password: bool
+    masked_smtp_password: str
+    smtp_configured: bool
     has_api_key: bool
     masked_api_key: str
     has_limitless_api_key: bool
@@ -101,6 +144,8 @@ class PublicSettings(BaseModel):
     utility_fast_model: str
     image_base_url: str
     image_model: str
+    video_model: str
+    video_audio: bool
 
 
 class Compile(Request):
@@ -124,6 +169,7 @@ class NewSession(Request):
 
 
 class SessionPatch(Request):
+    active_video_url: str | None = None
     limitless_mode: bool | None = None
     scene_play_mode: bool | None = None
     persona_id: Label | None = None
@@ -165,7 +211,18 @@ class Swipe(Request):
         return self
 
 
+class AdminUserPatch(Request):
+    role: Literal["admin", "user"] | None = None
+    is_disabled: bool | None = None
+    email_verified: bool | None = None
+
+
+class AdminCharacterPatch(Request):
+    is_public: bool
+
+
 class TTSRequest(Request):
+    session_id: Label | None = None
     text: Text
     character_id: Label
 
@@ -177,6 +234,10 @@ class TTSResponse(BaseModel):
 
 class Photo(Request):
     custom_note: Text | None = Field(None, max_length=300)
+
+
+class VideoTriggerRequest(Photo):
+    pass
 
 
 class Branch(Request):
@@ -229,3 +290,78 @@ class TurnResult(BaseModel):
 class SwipeResult(BaseModel):
     message: Message
     session: dict
+
+
+class LedgerEntry(BaseModel):
+    id: str
+    user_id: str
+    delta: int
+    balance_after: int
+    kind: str
+    note: str
+    created_at: str
+
+
+class WalletStatus(BaseModel):
+    credits: int
+    is_vip: bool
+    vip_expires_at: str | None
+    checked_in_today: bool
+    daily_reward: int
+    pricing: dict[str, int]
+    ledger: list[LedgerEntry]
+
+
+class CheckinResponse(BaseModel):
+    reward: int
+    wallet: WalletStatus
+
+
+class RedeemRequest(Request):
+    code: Label
+
+
+class RedeemResponse(BaseModel):
+    code: str
+    credits_added: int
+    vip_days_added: int
+    wallet: WalletStatus
+
+
+class RedeemCodeRow(BaseModel):
+    code: str
+    batch_name: str
+    credits: int
+    vip_days: int
+    max_uses: int
+    used_count: int
+    expires_at: str | None
+    is_active: bool
+    created_by: str | None
+    created_at: str
+
+
+class AdminRedeemCreate(Request):
+    count: int = Field(1, ge=1, le=200)
+    prefix: str = Field("VELVET", pattern=r"^[a-zA-Z0-9]{1,24}$")
+    batch_name: str = Field("", max_length=120)
+    custom_code: str | None = Field(None, pattern=r"^[a-zA-Z0-9一-鿿][a-zA-Z0-9一-鿿_-]{0,63}$")
+    credits: int = Field(0, ge=0, le=10000000)
+    vip_days: int = Field(0, ge=0, le=36500)
+    max_uses: int = Field(1, ge=1, le=1000000)
+    expires_in_days: int | None = Field(None, ge=1, le=36500)
+
+
+class AdminRedeemPatch(Request):
+    is_active: bool
+
+
+class AdminRedeemListResponse(BaseModel):
+    summary: dict[str, int]
+    items: list[RedeemCodeRow]
+
+
+class AdminCreditAdjust(Request):
+    credits_delta: int = Field(0, ge=-10000000, le=10000000)
+    vip_days_delta: int = Field(0, ge=-36500, le=36500)
+    note: str = Field("", max_length=160)

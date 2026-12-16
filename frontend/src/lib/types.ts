@@ -1,4 +1,21 @@
+export interface EmailCodeSent {
+  ok: boolean;
+  delivery: "smtp" | "local_preview";
+  expires_in: number;
+  dev_code: string | null;
+}
+export interface TurnStatus {
+  label: string;
+}
 export interface User {
+  credits: number;
+  vip_expires_at: string | null;
+  is_vip: boolean;
+  checked_in_today: boolean;
+  email: string | null;
+  email_verified: boolean;
+  is_disabled: boolean;
+  last_active_at: string | null;
   id: string;
   username: string;
   display_name: string;
@@ -18,6 +35,7 @@ export interface Health {
   ok: boolean;
   live_llm_configured: boolean;
   live_image_configured: boolean;
+  live_video_configured: boolean;
 }
 export type TTSResponse =
   | { provider: "doubao-seed-tts-2.0"; audio_url: string }
@@ -31,6 +49,13 @@ export interface SettingsTestResponse {
   error: string | null;
 }
 export interface Settings {
+  smtp_host: string;
+  smtp_port: number;
+  smtp_user: string;
+  smtp_from: string;
+  has_smtp_password: boolean;
+  masked_smtp_password: string;
+  smtp_configured: boolean;
   has_api_key: boolean;
   masked_api_key: string;
   has_limitless_api_key: boolean;
@@ -45,9 +70,12 @@ export interface Settings {
   utility_fast_model: string;
   image_base_url: string;
   image_model: string;
+  video_model: string;
+  video_audio: boolean;
 }
 export type SettingsPatch = Partial<
-  Omit<Settings, `has_${string}` | `masked_${string}`> & {
+  Omit<Settings, "smtp_configured" | `has_${string}` | `masked_${string}`> & {
+    smtp_password: string;
     api_key: string;
     clear_api_key: boolean;
     limitless_api_key: string;
@@ -55,7 +83,11 @@ export type SettingsPatch = Partial<
     image_api_key: string;
   }
 >;
+type VideoStatus = "running" | "failed" | "ready" | null;
 export interface Character {
+  cover_video_url?: string | null;
+  cover_video_status?: VideoStatus;
+  cover_video_error?: string | null;
   id: string;
   name: string;
   title: string;
@@ -128,12 +160,13 @@ export interface SessionRow {
   triggered_lore_ids: string[];
   chapter_completed: boolean;
   active_bg_url: string | null;
+  active_video_url: string | null;
   turn_count: number;
   created_at: string;
   updated_at: string;
 }
 export type SessionPatch = Partial<
-  Pick<SessionRow, "limitless_mode" | "scene_play_mode" | "persona_id" | "pinned_memories">
+  Pick<SessionRow, "active_video_url" | "limitless_mode" | "scene_play_mode" | "persona_id" | "pinned_memories">
 >;
 export interface MemorySheet {
   user_profile: string[];
@@ -160,6 +193,7 @@ export interface SessionInfo extends SessionRow {
   unlocked_secret_count: number;
 }
 export interface Variant {
+  edited?: boolean;
   content: string;
   model_used: string;
   triggered_lores: Clue[];
@@ -189,6 +223,9 @@ export interface Diary extends Reward {
   milestone_tag: string;
 }
 export interface Moment extends Reward {
+  video_url?: string | null;
+  video_status?: VideoStatus;
+  video_error?: string | null;
   image_url: string;
   polaroid_note: string;
   location_stamp: string;
@@ -224,3 +261,149 @@ export interface Suggestion {
   content: string;
 }
 export const active = (m: Message) => m.variants[m.active_index];
+
+export interface TelemetryEvent {
+  id: string;
+  created_at: string;
+  user_id: string | null;
+  session_id: string | null;
+  character_id: string | null;
+  kind: string;
+  provider_host: string;
+  model: string;
+  status: "ok" | "offline" | "error" | "refusal_failover" | "refusal_blocked" | "cache_hit" | "safety_blocked";
+  ttft_ms: number;
+  latency_ms: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  limitless_mode: boolean;
+  error_detail: string | null;
+}
+export interface AdminOverview {
+  kpis: {
+    total_credits_balance: number;
+    vip_users: number;
+    redeemed_codes_window: number;
+    safety_blocks_window: number;
+    total_users: number;
+    disabled_users: number;
+    active_users_24h: number;
+    active_users_window: number;
+    total_sessions: number;
+    total_turns: number;
+    avg_turns_per_session: number;
+    proactive_messages_sent: number;
+    total_diaries: number;
+    total_polaroids: number;
+    calls_window: number;
+    avg_ttft_ms: number;
+    refusal_count_window: number;
+    failover_count_window: number;
+    error_count_window: number;
+    total_tokens_window: number;
+  };
+  billing: { provider: string; budget_limit: number; budget_used: number; budget_remaining: number } | null;
+  stage_funnel: { stage: number; label: string; count: number; percentage: number }[];
+  retention: { day: number; eligible: number; retained: number; rate: number }[];
+  daily_series: {
+    date: string; messages: number; active_users: number; calls: number; tokens: number;
+    refusals: number; errors: number;
+  }[];
+  models: {
+    kind: string; provider_host: string; model: string; calls: number; ok_calls: number; ok_rate: number;
+    avg_ttft_ms: number; avg_latency_ms: number; prompt_tokens: number; completion_tokens: number;
+    total_tokens: number; refusals: number; failovers: number; errors: number;
+    refusal_rate: number; failover_rate: number;
+  }[];
+  recent_alerts: (TelemetryEvent & {
+    username: string | null; display_name: string | null; character_name: string | null;
+  })[];
+  pending_email_codes: {email: string; code_preview: string; expires_at: string; created_at: string}[];
+}
+export interface AdminUserRow extends User {
+  last_checkin_date: string | null;
+  session_count: number;
+  total_turns: number;
+  message_count: number;
+  diary_count: number;
+  polaroid_count: number;
+  custom_character_count: number;
+  bookmark_count: number;
+  favorite_character_name: string | null;
+}
+export interface AdminSessionRow extends Pick<SessionRow,
+  "id" | "character_id" | "character_name" | "title" | "parent_session_id" | "what_if_premise" |
+  "limitless_mode" | "affection" | "trust" | "tension" | "triggered_lore_ids" | "turn_count" | "updated_at"> {
+  user_id: string | null;
+  username: string | null;
+  display_name: string | null;
+  email: string | null;
+  stage: number;
+  message_count: number;
+  matched_excerpt: string | null;
+}
+export interface AdminSessionDetail {
+  session: SessionInfo & { user_id: string | null };
+  owner: User | null;
+  character: Profile;
+  persona: Persona;
+  messages: Message[];
+  memory_chunks: {
+    id: string; start_seq: number; end_seq: number; summary_text: string; keywords_text: string; created_at: string;
+  }[];
+  diaries: Diary[];
+  moments: Moment[];
+  telemetry: TelemetryEvent[];
+}
+export interface AdminCharacterStat {
+  id: string; name: string; title: string; is_builtin: boolean; is_public: boolean; owner_user_id: string | null;
+  session_count: number; unique_users: number; total_turns: number; avg_turns: number; bookmark_count: number;
+  assistant_messages: number; rerolled_messages: number; extra_swipes: number; reroll_rate: number;
+  stage1_sessions: number; stage2_sessions: number; stage1_rate: number; stage2_rate: number;
+  lore_stats: (Clue & {category: string; is_secret_flag: boolean; unlocked_count: number; unlock_rate: number})[];
+}
+
+export interface CrisisHotline {
+  name: string;
+  phone: string;
+}
+export interface LedgerEntry {
+  id: string;
+  user_id: string;
+  delta: number;
+  balance_after: number;
+  kind: string;
+  note: string;
+  created_at: string;
+}
+export interface WalletStatus extends Pick<User, "credits" | "is_vip" | "vip_expires_at" | "checked_in_today"> {
+  daily_reward: number;
+  pricing: Record<string, number>;
+  ledger: LedgerEntry[];
+}
+export interface CheckinResponse {
+  reward: number;
+  wallet: WalletStatus;
+}
+export interface RedeemResponse {
+  code: string;
+  credits_added: number;
+  vip_days_added: number;
+  wallet: WalletStatus;
+}
+export interface RedeemCodeRow {
+  code: string;
+  batch_name: string;
+  credits: number;
+  vip_days: number;
+  max_uses: number;
+  used_count: number;
+  expires_at: string | null;
+  is_active: boolean;
+  created_by: string | null;
+  created_at: string;
+}
+export interface AdminRedeemListResponse {
+  summary: { total_codes: number; active_codes: number; total_redemptions: number; total_credits_redeemed: number };
+  items: RedeemCodeRow[];
+}

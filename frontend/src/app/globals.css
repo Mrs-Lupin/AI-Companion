@@ -403,6 +403,18 @@ input[type="checkbox"] {
   --tint: #26122b;
   --light: #ffc8ee;
 }
+.poster[data-id="char_shenqichi"] {
+  --tint: #102420;
+  --light: #b9f3df;
+}
+.poster[data-id="char_peijinxue"] {
+  --tint: #281218;
+  --light: #ffc7c7;
+}
+.poster[data-id="char_eve"] {
+  --tint: #211334;
+  --light: #e2c4ff;
+}
 .poster:hover {
   border-color: color-mix(in srgb, var(--light) 55%, transparent);
   box-shadow: 0 16px 40px #0402097d;

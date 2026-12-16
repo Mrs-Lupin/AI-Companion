@@ -10,7 +10,9 @@ import {
   MessagesSquare,
   Plus,
   ArrowUp,
+  Square,
   Camera,
+  Film,
   GitBranch,
   Smartphone,
   Images,
@@ -24,6 +26,7 @@ import { Loading } from "./UI";
 const features = [
   ["phone", "小手机", Smartphone],
   ["snap", "拍立得", Camera],
+  ["video", "动态影像", Film],
   ["branch", "如果", GitBranch],
   ["diary", "私密手记", BookHeart],
   ["album", "回忆相册", Images],
@@ -36,12 +39,13 @@ interface Props {
   s: Session;
   busy: boolean;
   pending: boolean;
+  stop: () => void;
   open: (name: Tool) => void;
   toggle: () => void;
   inspire: () => Promise<Suggestion[] | undefined>;
   send: (content: string) => Promise<boolean>;
 }
-export function Composer({ s, busy, pending, open, toggle, inspire, send }: Props) {
+export function Composer({ s, busy, pending, stop, open, toggle, inspire, send }: Props) {
   const [more, setMore] = useState(false);
   const [ideas, setIdeas] = useState<Suggestion[]>([]);
   const [input, setInput] = useState("");
@@ -78,9 +82,9 @@ export function Composer({ s, busy, pending, open, toggle, inspire, send }: Prop
     if (busy || !content.trim()) return;
     setMore(false);
     setIdeas([]);
-    if (custom) setInput("");
     const ok = await send(content.trim());
-    if (!ok && custom) setInput(content);
+    if (ok && custom) setInput("");
+    if (!ok && !custom && !input) setInput((draft) => draft || content);
     textarea.current?.focus();
   }
   return (
@@ -163,11 +167,12 @@ export function Composer({ s, busy, pending, open, toggle, inspire, send }: Prop
           </button>
           <button
             className="icon send"
-            disabled={busy || !input.trim()}
-            title="发送"
-            onClick={() => submit(input, true)}
+            disabled={!pending && (busy || !input.trim())}
+            title={pending ? "停止生成" : "发送"}
+            aria-label={pending ? "停止生成" : "发送"}
+            onClick={pending ? stop : () => submit(input, true)}
           >
-            {busy ? <Loading /> : <ArrowUp />}
+            {pending ? <Square size={15} fill="currentColor" /> : busy ? <Loading /> : <ArrowUp />}
           </button>
         </div>
       </div>

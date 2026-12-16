@@ -2,8 +2,11 @@
 import asyncio
 import math
 import re
+from time import perf_counter
 
 import httpx
+
+from ..services.telemetry_service import estimate_tokens, record_event
 
 
 def cosine_similarity(a: list[float], b: list[float]) -> float:
@@ -27,9 +30,10 @@ def ngram_similarity(query: str, target: str) -> float:
     return len(grams & char_ngrams(target)) / max(3, min(len(grams), 14))
 
 
-async def embed_texts(cfg, texts: list[str]) -> list[list[float]] | None:
+async def embed_texts(cfg, texts: list[str], *, kind="embedding", session_id=None) -> list[list[float]] | None:
     if not cfg.api_key or not cfg.embedding_model or not texts:
         return None
+    started, status = perf_counter(), "error"
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(3.5, connect=1.5)) as client:
             response = await asyncio.wait_for(client.post(
@@ -53,7 +57,12 @@ async def embed_texts(cfg, texts: list[str]) -> list[list[float]] | None:
                     or not all(type(v) in (int, float) and math.isfinite(v) for v in vec)):
                 return None
             vectors.append(vec)
+        status = "ok"
         return vectors
     except (httpx.HTTPError, httpx.InvalidURL, TimeoutError, ValueError, OverflowError,
             KeyError, AttributeError, TypeError, RecursionError):
         return None
+    finally:
+        record_event(cfg, kind=kind, session_id=session_id, provider_url=cfg.base_url,
+                     model=cfg.embedding_model, status=status, latency_ms=round((perf_counter() - started) * 1000),
+                     prompt_tokens=estimate_tokens(texts))

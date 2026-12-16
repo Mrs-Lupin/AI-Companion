@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { X, Feather, LoaderCircle, GitBranch, Check, BookOpen } from "lucide-react";
+import { X, Feather, LoaderCircle, GitBranch, Trash2, Check, BookOpen } from "lucide-react";
 import { playUrl, rawBase } from "@/lib/api";
 import type { Character, SessionRow } from "@/lib/types";
 
@@ -67,30 +67,44 @@ export function Modal({
   );
 }
 
-export function HistoryList({ rows, activeId }: { rows: SessionRow[]; activeId?: string }) {
+export function HistoryList({ rows, activeId, onDelete }: {
+  rows: SessionRow[];
+  activeId?: string;
+  onDelete?: (sid: string) => void;
+}) {
   if (!rows.length) return <p className="muted">还没有开场的故事。在探索页选择一位角色入戏吧。</p>;
   return (
     <div className="stack">
       {rows.map((row) => (
-        <a
-          className="option flex items-center gap-3"
-          key={row.id}
-          href={playUrl(row.id)}
-          aria-current={row.id === activeId ? "page" : undefined}
-        >
-          {row.parent_session_id ? <GitBranch /> : <BookOpen />}
-          <div className="min-w-0 flex-1">
-            <strong>
-              {row.character_name} · {row.parent_session_id ? "平行分支" : "主线"}
-            </strong>
-            <p className="truncate">{row.title}</p>
-            <small>
-              {new Date(row.updated_at).toLocaleString("zh-CN")} · 第 {row.turn_count} 轮{" "}
-              {row.chapter_completed && " · 已破冰"}
-            </small>
-          </div>
-          {row.id === activeId && <Check />}
-        </a>
+        <div key={row.id} className="flex items-center gap-2">
+          <a
+            className="option flex min-w-0 flex-1 items-center gap-3"
+            href={playUrl(row.id)}
+            aria-current={row.id === activeId ? "page" : undefined}
+          >
+            {row.parent_session_id ? <GitBranch /> : <BookOpen />}
+            <div className="min-w-0 flex-1">
+              <strong>
+                {row.character_name} · {row.parent_session_id ? "平行分支" : "主线"}
+              </strong>
+              <p className="truncate">{row.title}</p>
+              <small>
+                {new Date(row.updated_at).toLocaleString("zh-CN")} · 第 {row.turn_count} 轮{" "}
+                {row.chapter_completed && " · 已破冰"}
+              </small>
+            </div>
+            {row.id === activeId && <Check />}
+          </a>
+          {onDelete && (
+            <button className="icon shrink-0 hover:text-rose-300" title="删除故事线"
+              aria-label={"删除故事线 " + row.title} onClick={() => {
+                if (confirm("确定删除「" + row.title + "」及其全部消息、手记和相册记录？独立分支将保留。"))
+                  onDelete(row.id);
+              }}>
+              <Trash2 size={16} />
+            </button>
+          )}
+        </div>
       ))}
     </div>
   );
@@ -98,7 +112,9 @@ export function HistoryList({ rows, activeId }: { rows: SessionRow[]; activeId?:
 
 export function safeImage(src: string) {
   const value = src.trim();
-  if (value.startsWith("/api/uploads/")) return rawBase + value;
+  if (/^\/api\/uploads\/(?:card_[a-f0-9]{32}\.png|photo_[a-f0-9]{32}\.(?:png|jpg|webp)|video_[a-f0-9]{32}\.mp4)$/.test(value))
+    return rawBase + value;
+  if (/^\/char_[a-z0-9_-]+\.webp$/.test(value)) return value;
   if (/^<svg[\s>]/i.test(value)) return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(value);
   return /^(data:image\/|https?:\/\/)/i.test(value) ? value : undefined;
 }
@@ -131,7 +147,8 @@ export function Picture({
 }
 
 export const illustrated = (c: Character) =>
-  c.is_builtin && ["char_luchenzhou", "char_xielin", "char_kael"].includes(c.id);
+  c.is_builtin &&
+  ["char_luchenzhou", "char_xielin", "char_kael", "char_shenqichi", "char_peijinxue", "char_eve"].includes(c.id);
 async function localCard(id: string, file?: File): Promise<Blob | undefined> {
   const db = await new Promise<IDBDatabase>((resolve, reject) => {
     const open = indexedDB.open("velvet-art", 1);
@@ -154,7 +171,11 @@ async function localCard(id: string, file?: File): Promise<Blob | undefined> {
 export async function savePortrait(id: string, file: File) {
   await localCard(id, file);
 }
-export function Portrait({ character: c, className = "" }: { character: Character; className?: string }) {
+export function Portrait({ character: c, className = "", animated = false }: {
+  character: Character;
+  className?: string;
+  animated?: boolean;
+}) {
   const [local, setLocal] = useState<{ id: string; url: string }>();
   const uploaded = c.avatar_url ? safeImage(c.avatar_url) : undefined;
   const source = safeImage(c.avatar_svg);
@@ -178,5 +199,16 @@ export function Portrait({ character: c, className = "" }: { character: Characte
   }, [c.id, raw, uploaded]);
   const image =
     uploaded || (local?.id === c.id ? local.url : illustrated(c) && raw ? "/" + c.id + ".webp" : source);
-  return image ? <Picture className={className} alt={c.name} src={image} fallback={source} /> : null;
+  const video = animated && safeImage(c.cover_video_url || "");
+  return (
+    <>
+      {image && <Picture className={className} alt={c.name} src={image} fallback={source} />}
+      {video && (
+        <video key={video} className={className} src={video} autoPlay muted loop playsInline aria-hidden
+          style={{ opacity: 0, transition: "opacity 250ms, transform 250ms" }}
+          onPlaying={(e) => { e.currentTarget.style.opacity = "1"; }}
+          onError={(e) => { e.currentTarget.style.opacity = "0"; }} />
+      )}
+    </>
+  );
 }

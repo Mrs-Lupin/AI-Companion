@@ -1,5 +1,17 @@
 import type {
+  AdminOverview,
+  WalletStatus,
+  CheckinResponse,
+  RedeemResponse,
+  RedeemCodeRow,
+  AdminRedeemListResponse,
+  AdminUserRow,
+  AdminSessionRow,
+  AdminSessionDetail,
+  AdminCharacterStat,
   AuthResponse,
+  EmailCodeSent,
+  TurnStatus,
   AuthState,
   Character,
   Profile,
@@ -22,7 +34,8 @@ import type {
   TTSResponse,
 } from "./types";
 
-export const rawBase = (process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8000").replace(
+const envBase = process.env.NEXT_PUBLIC_API_BASE_URL;
+export const rawBase = (envBase ?? (process.env.NODE_ENV === "production" ? "" : "http://127.0.0.1:8000")).replace(
   /\/+$/,
   "",
 );
@@ -80,9 +93,31 @@ export class ApiError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    readonly code?: string,
+    readonly detail?: Record<string, unknown>,
   ) {
     super(message);
   }
+}
+
+export function walletDirty() {
+  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("velvet:wallet-dirty"));
+}
+
+function apiFailure(status: number, detail: unknown, session = false) {
+  const data = detail && typeof detail === "object" && !Array.isArray(detail)
+    ? detail as Record<string, unknown> : undefined;
+  const code = typeof data?.code === "string" ? data.code : undefined;
+  const fallback = "请求失败 " + status;
+  const message = data ? String(data.message || fallback)
+    : status === 409 && session ? "剧情已在其他窗口更新，请刷新后重试。"
+    : Array.isArray(detail) ? detail.map((d) => d.loc.at(-1) + " · " + d.msg).join("，")
+    : String(detail || fallback);
+  if (typeof window !== "undefined") {
+    if (code === "SAFETY_CRISIS_HELP") window.dispatchEvent(new CustomEvent("velvet:crisis-help", { detail }));
+    if (status === 402) window.dispatchEvent(new CustomEvent("velvet:insufficient", { detail: message }));
+  }
+  return new ApiError(status, message, code, data);
 }
 
 async function request(path: string, method = "GET", body?: object, signal?: AbortSignal) {
@@ -100,24 +135,23 @@ async function request(path: string, method = "GET", body?: object, signal?: Abo
   });
   if (!r.ok) {
     const { detail } = await r.json().catch(() => ({}));
-    throw new ApiError(
-      r.status,
-      r.status === 409 && path.startsWith("/sessions/")
-        ? "剧情已在其他窗口更新，请刷新后重试。"
-        : Array.isArray(detail)
-          ? detail.map((d) => d.loc.at(-1) + " · " + d.msg).join("，")
-          : detail || "请求失败 " + r.status,
-    );
+    throw apiFailure(r.status, detail, path.startsWith("/sessions/"));
   }
   return r;
 }
 async function json<T>(path: string, method?: string, body?: object): Promise<T> {
-  return (await request(path, method, body)).json();
+  try {
+    return await (await request(path, method, body)).json();
+  } finally {
+    if (method === "POST" && /\/(checkin|redeem|compile|consolidate|proactive-check|reroll|inspiration|video|cover-video|polaroid|what-if|credits)$/.test(path))
+      walletDirty();
+  }
 }
 
 export async function readTurn(
   stream: ReadableStream<Uint8Array>,
   append: (chunk: string) => void,
+  onStatus?: (label: string) => void,
 ): Promise<TurnResult> {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
@@ -135,9 +169,10 @@ export async function readTurn(
         if (!data) continue;
         const payload = JSON.parse(data);
         if (event === "chunk") append(payload.content);
+        if (event === "status") onStatus?.((payload as TurnStatus).label);
         if (event === "done") return payload;
         if (event === "error")
-          throw new Error(payload.status === 409 ? "剧情已更新，请核对记录后重试。" : payload.detail);
+          throw apiFailure(payload.status || 500, payload.detail, true);
       }
       if (done) throw new Error("回复中断，请核对记录后重试。");
     }
@@ -149,9 +184,49 @@ export async function readTurn(
 type Credentials = { username: string; password: string };
 type Bookmarks = { character_ids: string[] };
 
+function query(values: Record<string, string | number | boolean | undefined>) {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(values)) {
+    if (value !== undefined && value !== "") params.set(key, String(value));
+  }
+  return params.toString();
+}
+
 export const api = {
+  wallet: () => json<WalletStatus>("/wallet"),
+  walletCheckin: () => json<CheckinResponse>("/wallet/checkin", "POST"),
+  walletRedeem: (code: string) => json<RedeemResponse>("/wallet/redeem", "POST", { code }),
+  adminAdjustCredits: (id: string, body: { credits_delta: number; vip_days_delta: number; note: string }) =>
+    json<AdminUserRow>("/admin/users/" + encodeURIComponent(id) + "/credits", "POST", body),
+  adminRedeemCodes: (filters: { q?: string; status?: string } = {}) =>
+    json<AdminRedeemListResponse>("/admin/redeem-codes?" + query(filters)),
+  adminCreateRedeemCodes: (body: {
+    batch_name: string; count: number; custom_code?: string; credits: number;
+    vip_days: number; max_uses: number; expires_in_days?: number; prefix?: string;
+  }) => json<{ created: RedeemCodeRow[] }>("/admin/redeem-codes", "POST", body),
+  adminPatchRedeemCode: (code: string, is_active: boolean) =>
+    json<RedeemCodeRow>("/admin/redeem-codes/" + encodeURIComponent(code), "PATCH", { is_active }),
+  adminOverview: (days = 7) => json<AdminOverview>("/admin/overview?days=" + days),
+  adminUsers: (filters: { q?: string; role?: string; sort?: string } = {}) =>
+    json<AdminUserRow[]>("/admin/users?" + query(filters)),
+  adminPatchUser: (id: string, patch: Partial<Pick<AdminUserRow, "role" | "is_disabled" | "email_verified">>) =>
+    json<AdminUserRow>("/admin/users/" + encodeURIComponent(id), "PATCH", patch),
+  adminSessions: (filters: {
+    user_id?: string; character_id?: string; stage?: string | number; limitless?: boolean;
+    q?: string; limit?: number; offset?: number;
+  } = {}) => json<{ total: number; items: AdminSessionRow[] }>("/admin/sessions?" + query(filters)),
+  adminSessionDetail: (id: string) => json<AdminSessionDetail>("/admin" + sid(id)),
+  adminCharacterStats: () => json<AdminCharacterStat[]>("/admin/characters/stats"),
+  adminPatchCharacter: (id: string, is_public: boolean) =>
+    json<AdminCharacterStat>("/admin/characters/" + encodeURIComponent(id), "PATCH", { is_public }),
   authMe: () => json<AuthState>("/auth/me"),
-  async register(data: Credentials & { display_name?: string }) {
+  sendEmailCode: (email: string) => json<EmailCodeSent>("/auth/email/send-code", "POST", { email }),
+  async verifyEmailCode(email: string, code: string, display_name?: string) {
+    const res = await json<AuthResponse>("/auth/email/verify-login", "POST", { email, code, display_name });
+    authToken.set(res.token);
+    return res;
+  },
+  async register(data: Credentials & { display_name?: string; email?: string }) {
     const res = await json<AuthResponse>("/auth/register", "POST", data);
     authToken.set(res.token);
     return res;
@@ -175,11 +250,14 @@ export const api = {
   health: () => json<Health>("/health"),
   async tts(text: string, characterId: string, signal?: AbortSignal): Promise<TTSResponse> {
     try {
-      const r = await request("/tts", "POST", { text, character_id: characterId }, signal);
-      if (r.status !== 204) return r.json();
+      const session_id = window.location.pathname.match(/^\/play\/(session_[a-f0-9]+)\/?$/)?.[1];
+      const r = await request("/tts", "POST", { text, character_id: characterId, session_id }, signal);
+      if (r.status !== 204) return await r.json();
     } catch (e) {
       const unavailable = e instanceof ApiError && (e.status === 404 || e.status === 503);
       if (signal?.aborted || (!unavailable && !(e instanceof TypeError))) throw e;
+    } finally {
+      walletDirty();
     }
     return { provider: "browser", audio_url: null };
   },
@@ -188,6 +266,11 @@ export const api = {
     json<SettingsTestResponse>("/settings/test", "POST", patch),
   save: (patch: SettingsPatch) => json<Settings>("/settings", "POST", patch),
   characters: () => json<Character[]>("/characters"),
+  previewCharacter: (cid: string) => json<Profile>("/characters/" + encodeURIComponent(cid)),
+  deleteCharacter: (cid: string) => json<{ ok: boolean }>("/characters/" + encodeURIComponent(cid), "DELETE"),
+  deleteSession: (id: string) => json<{ ok: boolean }>(sid(id), "DELETE"),
+  rewindMessage: (id: string, mid: string) =>
+    json<Session>(sid(id) + "/messages/" + encodeURIComponent(mid), "DELETE"),
   profile: (cid: string, id: string) =>
     json<Profile>("/characters/" + encodeURIComponent(cid) + "?session_id=" + encodeURIComponent(id)),
   compile: (data: { hook: string; name?: string; category?: string }) =>
@@ -215,10 +298,15 @@ export const api = {
     content: string,
     append: (chunk: string) => void,
     signal: AbortSignal,
+    onStatus?: (label: string) => void,
   ): Promise<TurnResult> {
     const stream = typeof ReadableStream !== "undefined";
-    const r = await request(sid(id) + "/messages", "POST", { content, stream }, signal);
-    return stream && r.body ? readTurn(r.body, append) : r.json();
+    try {
+      const r = await request(sid(id) + "/messages", "POST", { content, stream }, signal);
+      return await (stream && r.body ? readTurn(r.body, append, onStatus) : r.json());
+    } finally {
+      walletDirty();
+    }
   },
   change: (id: string, mid: string, patch?: { active_index: number } | { edited_content: string }) =>
     json<{ message: Message; session: SessionInfo }>(
@@ -228,8 +316,17 @@ export const api = {
     ),
   inspire: (id: string) => json<{ suggestions: Suggestion[] }>(sid(id) + "/inspiration", "POST"),
   phone: (id: string) => json<Phone>(sid(id) + "/phone"),
+  animateMoment: (id: string, mid: string, custom_note?: string) =>
+    json<Moment>(sid(id) + "/moments/" + encodeURIComponent(mid) + "/video", "POST", { custom_note }),
+  createVideoMoment: (id: string, custom_note?: string) =>
+    json<Moment>(sid(id) + "/video", "POST", { custom_note }),
+  getMoment: (id: string, mid: string) =>
+    json<{ moment: Moment; active_video_url: string | null }>(sid(id) + "/moments/" + encodeURIComponent(mid)),
+  generateCoverVideo: (cid: string) =>
+    json<Profile>("/characters/" + encodeURIComponent(cid) + "/cover-video", "POST", {}),
   snap: (id: string) => json<Moment>(sid(id) + "/polaroid", "POST", {}),
-  branch: (id: string, premise: string) => json<Session>(sid(id) + "/what-if", "POST", { premise }),
+  branch: (id: string, premise: string, upto_message_id?: string) =>
+    json<Session>(sid(id) + "/what-if", "POST", { premise, upto_message_id }),
 };
 // Only migrate cards visible to the account that initiated the sync.
 export async function syncLegacyBookmarks(cards?: Character[], saved?: string[]) {

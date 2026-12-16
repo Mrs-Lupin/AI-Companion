@@ -12,8 +12,47 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
  id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE, display_name TEXT NOT NULL,
  password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('admin','user')),
+ email TEXT, email_verified INTEGER DEFAULT 0, is_disabled INTEGER DEFAULT 0, last_active_at TEXT,
+ credits INTEGER NOT NULL DEFAULT 80, vip_expires_at TEXT, last_checkin_date TEXT,
  created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS credit_ledger (
+ id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ delta INTEGER NOT NULL, balance_after INTEGER NOT NULL, kind TEXT NOT NULL,
+ note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_credit_ledger_user ON credit_ledger(user_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS redeem_codes (
+ code TEXT PRIMARY KEY COLLATE NOCASE, batch_name TEXT NOT NULL DEFAULT '',
+ credits INTEGER NOT NULL DEFAULT 0, vip_days INTEGER NOT NULL DEFAULT 0,
+ max_uses INTEGER NOT NULL DEFAULT 1, used_count INTEGER NOT NULL DEFAULT 0,
+ expires_at TEXT, is_active INTEGER NOT NULL DEFAULT 1,
+ created_by TEXT REFERENCES users(id) ON DELETE SET NULL, created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_redeem_codes_created ON redeem_codes(created_at DESC);
+CREATE TABLE IF NOT EXISTS redeem_uses (
+ code TEXT NOT NULL COLLATE NOCASE REFERENCES redeem_codes(code) ON DELETE CASCADE,
+ user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ redeemed_at TEXT NOT NULL, PRIMARY KEY(code,user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_redeemed_at ON redeem_uses(redeemed_at);
+CREATE TABLE IF NOT EXISTS telemetry_events (
+ id TEXT PRIMARY KEY, created_at TEXT NOT NULL,
+ user_id TEXT REFERENCES users(id) ON DELETE SET NULL, session_id TEXT, character_id TEXT,
+ kind TEXT NOT NULL, provider_host TEXT NOT NULL, model TEXT NOT NULL, status TEXT NOT NULL,
+ ttft_ms INTEGER DEFAULT 0, latency_ms INTEGER DEFAULT 0,
+ prompt_tokens INTEGER DEFAULT 0, completion_tokens INTEGER DEFAULT 0,
+ limitless_mode INTEGER DEFAULT 0, error_detail TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_telemetry_created ON telemetry_events(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_telemetry_user ON telemetry_events(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_telemetry_session ON telemetry_events(session_id, created_at);
+CREATE TABLE IF NOT EXISTS email_codes (
+ id TEXT PRIMARY KEY, email TEXT NOT NULL COLLATE NOCASE, code_hash TEXT NOT NULL, code_preview TEXT,
+ purpose TEXT NOT NULL DEFAULT 'login', attempts INTEGER DEFAULT 0, expires_at TEXT NOT NULL,
+ used_at TEXT, created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_email_codes_lookup ON email_codes(email, created_at DESC);
 CREATE TABLE IF NOT EXISTS auth_sessions (
  token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
  expires_at TEXT NOT NULL, created_at TEXT NOT NULL
@@ -21,6 +60,7 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
 CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id);
 CREATE TABLE IF NOT EXISTS characters (
  owner_user_id TEXT REFERENCES users(id), is_public INTEGER DEFAULT 0, avatar_url TEXT,
+ cover_video_url TEXT, cover_video_status TEXT, cover_video_task_id TEXT, cover_video_error TEXT,
  id TEXT PRIMARY KEY, name TEXT NOT NULL, title TEXT, tagline TEXT, category TEXT,
  tags_json TEXT, avatar_svg TEXT, scene_bg_css TEXT, synopsis TEXT, chapter_goal TEXT,
  chapter_clue TEXT, personality TEXT, first_message TEXT, mes_example TEXT, visual_anchor TEXT,
@@ -52,7 +92,7 @@ CREATE TABLE IF NOT EXISTS sessions (
  what_if_premise TEXT, limitless_mode INTEGER DEFAULT 0, scene_play_mode INTEGER DEFAULT 0,
  affection INTEGER, trust INTEGER, tension INTEGER, current_mood TEXT, current_location TEXT,
  character_outfit TEXT, pinned_memories_json TEXT, rolling_summary TEXT,
- triggered_lore_ids_json TEXT, chapter_completed INTEGER DEFAULT 0, active_bg_url TEXT,
+ triggered_lore_ids_json TEXT, chapter_completed INTEGER DEFAULT 0, active_bg_url TEXT, active_video_url TEXT,
  memory_sheet_json TEXT, memory_updated_turn INTEGER DEFAULT 0, last_user_active_at TEXT,
  last_proactive_at TEXT, proactive_count_since_reply INTEGER DEFAULT 0,
  turn_count INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT
@@ -82,6 +122,7 @@ CREATE TABLE IF NOT EXISTS diaries (
 CREATE TABLE IF NOT EXISTS moments (
  id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id),
  character_id TEXT REFERENCES characters(id), image_url TEXT, polaroid_note TEXT,
+ video_url TEXT, video_status TEXT, video_task_id TEXT, video_error TEXT,
  location_stamp TEXT, prompt_used TEXT, is_finale INTEGER DEFAULT 0, created_at TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_finale ON moments(session_id) WHERE is_finale=1;
@@ -90,7 +131,7 @@ CREATE INDEX IF NOT EXISTS session_album ON moments(session_id,created_at);
 JSON_FIELDS = {"tags", "stage_secrets", "phone_templates", "keywords", "pinned_memories",
                "triggered_lore_ids", "variants", "memory_sheet"}
 FLAGS = {"is_builtin", "is_public", "is_secret_flag", "is_default", "limitless_mode", "scene_play_mode",
-         "chapter_completed", "is_finale"}
+         "chapter_completed", "is_finale", "email_verified", "is_disabled", "is_active"}
 
 
 def now():
@@ -110,6 +151,9 @@ def connect(write=False):
     try:
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
         conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         yield conn
         conn.commit()
@@ -169,10 +213,15 @@ def add_character(conn, character, entries):
 def _migrate(conn):
     # Indexes on new columns must be created after upgrading pre-account tables.
     for table, additions in {
+        "users": {"email": "TEXT", "email_verified": "INTEGER DEFAULT 0",
+                  "is_disabled": "INTEGER DEFAULT 0", "last_active_at": "TEXT",
+                  "credits": "INTEGER DEFAULT 80", "vip_expires_at": "TEXT", "last_checkin_date": "TEXT"},
         "characters": {"owner_user_id": "TEXT REFERENCES users(id)", "is_public": "INTEGER DEFAULT 0",
-                       "avatar_url": "TEXT"},
+                       "avatar_url": "TEXT", "cover_video_url": "TEXT", "cover_video_status": "TEXT",
+                       "cover_video_task_id": "TEXT", "cover_video_error": "TEXT"},
+        "moments": {"video_url": "TEXT", "video_status": "TEXT", "video_task_id": "TEXT", "video_error": "TEXT"},
         "personas": {"user_id": "TEXT REFERENCES users(id)"},
-        "sessions": {"user_id": "TEXT REFERENCES users(id)", "memory_sheet_json": "TEXT",
+        "sessions": {"active_video_url": "TEXT", "user_id": "TEXT REFERENCES users(id)", "memory_sheet_json": "TEXT",
                      "memory_updated_turn": "INTEGER DEFAULT 0", "last_user_active_at": "TEXT",
                      "last_proactive_at": "TEXT", "proactive_count_since_reply": "INTEGER DEFAULT 0"},
     }.items():
@@ -180,9 +229,12 @@ def _migrate(conn):
         for name, definition in additions.items():
             if name not in columns:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+    conn.execute("UPDATE users SET credits=80 WHERE credits IS NULL")
     conn.execute("""UPDATE sessions SET memory_sheet_json=
                     '{"user_profile":[],"key_events":[],"items_and_places":[],"open_threads":[]}'
                     WHERE memory_sheet_json IS NULL""")
+    conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(LOWER(email))
+                    WHERE email IS NOT NULL AND email != ''""")
     conn.execute("DROP INDEX IF EXISTS default_persona")
     conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS user_default_persona
                     ON personas(COALESCE(user_id, ''), is_default) WHERE is_default=1""")
@@ -191,13 +243,19 @@ def _migrate(conn):
 
 
 def init_db():
+    from .services import safety_service
+    safety_service.reset_rate_limits()
     with connect() as conn:
         conn.executescript(SCHEMA)
         conn.execute("BEGIN IMMEDIATE")
         _migrate(conn)
-        if not conn.execute("SELECT 1 FROM characters LIMIT 1").fetchone():
-            for character, entries in BUILTINS:
+        for character, entries in BUILTINS:
+            if not conn.execute("SELECT 1 FROM characters WHERE id=?", (character["id"],)).fetchone():
                 add_character(conn, dict(character, is_public=True), entries)
+                continue
+            for entry in entries:
+                if not conn.execute("SELECT 1 FROM lorebook_entries WHERE id=?", (entry["id"],)).fetchone():
+                    insert(conn, "lorebook_entries", entry)
         if not conn.execute("SELECT 1 FROM personas LIMIT 1").fetchone():
             for persona in PERSONAS:
                 insert(conn, "personas", dict(persona, created_at=now()))

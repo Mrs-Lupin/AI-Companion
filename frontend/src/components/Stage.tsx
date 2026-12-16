@@ -2,6 +2,10 @@
 import { useRouter } from "next/navigation";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import {
+  Activity,
+  Film,
+  Volume2,
+  VolumeX,
   ArrowLeft,
   ChevronDown,
   GitBranch,
@@ -15,16 +19,17 @@ import {
   Settings2,
   X,
 } from "lucide-react";
-import { api, ApiError, playUrl, reason, syncLegacyBookmarks, watchAccount } from "@/lib/api";
+import { useWallet } from "./WalletModal";
+import { api, walletDirty, ApiError, playUrl, reason, syncLegacyBookmarks, watchAccount } from "@/lib/api";
 import type {
   AuthState,
+  User,
   Session,
   Profile,
   Persona,
   Phone,
   SessionRow,
   Lore,
-  Moment,
   SessionPatch,
   Suggestion,
   Settings,
@@ -55,6 +60,10 @@ const titles = {
 };
 type Panel = keyof typeof titles;
 type Game = { s: Session; c: Profile };
+
+function coverFields({ cover_video_url, cover_video_status, cover_video_error }: Profile) {
+  return { cover_video_url, cover_video_status, cover_video_error };
+}
 
 async function load(id: string): Promise<Game> {
   const s = await api.session(id);
@@ -109,12 +118,12 @@ export default function Stage({ id }: { id: string }) {
       />
     );
   }
-  return game && account ? (
+  return game && account?.auth.user ? (
     <Player
       key={game.s.id}
       initial={game}
       initialSettings={account.settings}
-      isAdmin={account.auth.user?.role === "admin"}
+      initialUser={account.auth.user}
       retry={retry}
     />
   ) : (
@@ -136,16 +145,19 @@ export default function Stage({ id }: { id: string }) {
 function Player({
   initial,
   initialSettings,
-  isAdmin,
+  initialUser,
   retry,
 }: {
   initial: Game;
   initialSettings: Settings;
-  isAdmin: boolean;
+  initialUser: User;
   retry: () => void;
 }) {
   const router = useRouter();
+  const wallet = useWallet(initialUser);
+  const isAdmin = initialUser.role === "admin";
   const [{ s, c }, setGame] = useState(initial);
+  const [audibleVideo, setAudibleVideo] = useState<string>();
   const [panel, setPanel] = useState<Panel>();
   const [settings, setSettings] = useState(initialSettings);
   const [collapsed, setCollapsed] = useState(false);
@@ -153,11 +165,14 @@ function Player({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState<{ messages: string[]; diary?: string }>();
   const [pending, setPending] = useState("");
+  const [statusLabel, setStatusLabel] = useState("");
+  const [branchPoint, setBranchPoint] = useState<string>();
   const [partial, setPartial] = useState("");
   const [personas, setPersonas] = useState<Persona[]>([]);
   const [rows, setRows] = useState<SessionRow[]>([]);
   const [phone, setPhone] = useState<Phone>();
-  const [photo, setPhoto] = useState<Moment>();
+  const [photoId, setPhotoId] = useState<string>();
+  const photo = s.moments.find((m) => m.id === photoId);
   const [lore, setLore] = useState<Lore>();
   const [memory, setMemory] = useState("");
   const [origin, setOrigin] = useState<Panel>();
@@ -166,6 +181,8 @@ function Player({
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const scene = s.scene_play_mode;
   const bg = safeImage(s.active_bg_url || "");
+  const videoBg = safeImage(s.active_video_url || "");
+  const videoMuted = !videoBg || audibleVideo !== videoBg;
   const backdrop = illustrated(c) ? "/scene_" + c.id.slice(5) + ".webp" : undefined;
 
   useEffect(() => {
@@ -205,6 +222,78 @@ function Player({
     setNotice({ messages, diary });
     timer.current = setTimeout(() => setNotice(undefined), diary ? 6000 : 3700);
   }
+  // A chat or settings response can carry a snapshot taken before the poll finished.
+  function applySnapshot(next: Game) {
+    setGame((prev) => {
+      const finished = prev.s.moments.filter((m) => m.video_status === "ready" || m.video_status === "failed");
+      const moments = next.s.moments.map((m) =>
+        m.video_status === "running" ? finished.find((item) => item.id === m.id) ?? m : m,
+      );
+      const active_video_url = prev.s.active_video_url !== s.active_video_url
+        ? prev.s.active_video_url : next.s.active_video_url;
+      return {
+        s: { ...next.s, moments, active_video_url },
+        c: next.c.cover_video_status === "running" && prev.c.cover_video_status !== "running"
+          ? { ...next.c, ...coverFields(prev.c) } : next.c,
+      };
+    });
+  }
+
+  const runningIds = s.moments.filter((m) => m.video_status === "running").map((m) => m.id).join(",");
+  const videoNotice = useEffectEvent((message: string) => notify([message]));
+  useEffect(() => {
+    if (!runningIds) return;
+    let stale = false;
+    const pending = new Set<string>();
+    const interval = setInterval(() => {
+      for (const mid of runningIds.split(",")) {
+        if (pending.has(mid)) continue;
+        pending.add(mid);
+        api.getMoment(s.id, mid).then(({ moment, active_video_url }) => {
+          if (stale || moment.video_status === "running") return;
+          setGame((prev) => ({
+            ...prev,
+            s: {
+              ...prev.s,
+              moments: prev.s.moments.map((m) => m.id === mid ? moment : m),
+              active_video_url: moment.video_status === "ready" ? active_video_url : prev.s.active_video_url,
+            },
+          }));
+          if (moment.video_status === "ready") {
+            videoNotice(active_video_url === moment.video_url
+              ? "✦ 5 秒动态影像已冲印完成，已设为剧场动态背景" : "✦ 5 秒动态影像已生成");
+          } else {
+            walletDirty();
+            videoNotice(moment.video_error || "动态影像生成失败");
+          }
+        }).catch(() => {
+          // Retry transient read failures on the next tick.
+        }).finally(() => pending.delete(mid));
+      }
+    }, 6000);
+    return () => {
+      stale = true;
+      clearInterval(interval);
+    };
+  }, [s.id, runningIds]);
+
+  useEffect(() => {
+    if (c.cover_video_status !== "running") return;
+    let stale = false;
+    const interval = setInterval(() => {
+      api.previewCharacter(c.id).then((next) => {
+        if (stale || next.cover_video_status === "running") return;
+        setGame((prev) => ({ ...prev, c: { ...prev.c, ...coverFields(next) } }));
+        if (next.cover_video_status === "failed") walletDirty();
+        videoNotice(next.cover_video_error || "✦ 动态封面已生成");
+      }).catch(() => {});
+    }, 6000);
+    return () => {
+      stale = true;
+      clearInterval(interval);
+    };
+  }, [c.id, c.cover_video_status]);
+
   function show(next?: Panel, parent?: Panel) {
     setError("");
     if (next === "diary") setNotice(undefined);
@@ -223,7 +312,8 @@ function Player({
       await task();
       return true;
     } catch (e) {
-      if (e instanceof ApiError && e.status === 401) retry();
+      if (wallet.handle(e, silent)) setError("");
+      else if (e instanceof ApiError && e.status === 401) retry();
       else if (!silent) setError(reason(e));
       return false;
     } finally {
@@ -237,13 +327,13 @@ function Player({
       const res = await api.proactiveCheck(s.id, minutes, hint);
       const msg = res.message;
       if (!res.triggered || !msg) {
-        if (!silent) setGame(await load(s.id));
+        if (!silent) applySnapshot(await load(s.id));
         return;
       }
       if (msg.seq === s.messages.length + 1) {
-        setGame({ c, s: { ...s, ...res.session, messages: [...s.messages, msg] } });
+        applySnapshot({ c, s: { ...s, ...res.session, messages: [...s.messages, msg] } });
       } else {
-        setGame(await load(s.id));
+        applySnapshot(await load(s.id));
       }
       if (!silent) show();
       notify(["✦ " + res.elapsed_label + "，" + c.name + " 主动发来了新动向"]);
@@ -267,14 +357,21 @@ function Player({
     };
   }, []);
 
+  function stop() {
+    controller.current?.abort();
+    setPending("");
+    setPartial("");
+    setStatusLabel("");
+  }
   async function send(text: string) {
-    return run(async () => {
+    let stopped = false;
+    const ok = await run(async () => {
       const ctrl = new AbortController();
       controller.current = ctrl;
       setPending(text);
       setPartial("");
       try {
-        const t = await api.turn(s.id, text, (chunk) => setPartial((v) => v + chunk), ctrl.signal);
+        const t = await api.turn(s.id, text, (chunk) => setPartial((v) => v + chunk), ctrl.signal, setStatusLabel);
         const delta = t.session.affection - s.affection;
         // A done frame contains SessionInfo, not the nested collections of a full session.
         const ids = new Set(t.session.triggered_lore_ids);
@@ -296,7 +393,7 @@ function Player({
         updated.unlocked_lores = profile.lorebook
           .filter((l) => ids.has(l.id))
           .map(({ id, title, category, content }) => ({ id, title, category, content: content || "" }));
-        setGame({ s: updated, c: profile });
+        applySnapshot({ s: updated, c: profile });
         notify(
           [
             ...fresh.map((l) => "解锁隐藏线索：【" + l.title + "】"),
@@ -305,24 +402,46 @@ function Player({
           t.new_diary?.title,
         );
       } catch (e) {
-        if (ctrl.signal.aborted) return;
+        stopped = ctrl.signal.aborted;
+        // A late stop can race a committed done frame. Reconcile before allowing another send.
         const saved = await load(s.id);
-        setGame(saved);
+        applySnapshot(saved);
         if (saved.s.turn_count > s.turn_count && saved.s.messages.at(-2)?.variants[0]?.content === text) {
           if (saved.s.diaries.length > s.diaries.length) notify([], saved.s.diaries.at(-1)?.title);
           return;
         }
-        throw e;
+        if (!stopped) throw e;
       } finally {
         controller.current = null;
+        setStatusLabel("");
         setPending("");
         setPartial("");
       }
     });
+    return ok && !stopped;
+  }
+  function rewind(mid: string) {
+    if (!confirm("回退此轮会删除本轮及之后的对话，并按剩余剧情重建记忆。已收藏的手记与拍立得会保留。确定继续？")) return;
+    void run(async () => {
+      const next = await api.rewindMessage(s.id, mid);
+      applySnapshot({ s: next, c: await api.profile(c.id, s.id) });
+      notify(["已回退至第 " + next.turn_count + " 轮"]);
+    });
+  }
+  function deleteSession(sid: string) {
+    void run(async () => {
+      await api.deleteSession(sid);
+      if (sid === s.id) {
+        router.replace("/");
+        return;
+      }
+      setRows(await api.sessions(c.id));
+      if (s.parent_session_id === sid) applySnapshot(await load(s.id));
+    });
   }
   async function update(data: SessionPatch) {
     const next = await api.patch(s.id, data);
-    setGame({
+    applySnapshot({
       s: next,
       c: next.triggered_lore_ids.length === s.triggered_lore_ids.length ? c : await api.profile(c.id, s.id),
     });
@@ -330,7 +449,7 @@ function Player({
   const edit: Edit = (mid, patch) =>
     run(async () => {
       const result = await api.change(s.id, mid, patch);
-      setGame({
+      applySnapshot({
         c,
         s: {
           ...s,
@@ -353,10 +472,19 @@ function Player({
   }
   function open(tool: Tool | "timelines") {
     run(async () => {
-      if (tool === "snap") {
-        const m = await api.snap(s.id);
-        setGame({ c, s: { ...s, moments: [...s.moments, m], active_bg_url: m.image_url } });
-        setPhoto(m);
+      if (tool === "branch") setBranchPoint(undefined);
+      if (tool === "memory") applySnapshot(await load(s.id));
+      if (tool === "snap" || tool === "video") {
+        const m = tool === "video" ? await api.createVideoMoment(s.id) : await api.snap(s.id);
+        setGame((prev) => ({
+          ...prev,
+          s: {
+            ...prev.s,
+            moments: [...prev.s.moments, m],
+            active_bg_url: tool === "snap" ? m.image_url : prev.s.active_bg_url,
+          },
+        }));
+        setPhotoId(m.id);
         show("photo");
         return;
       }
@@ -366,7 +494,19 @@ function Player({
       show(tool);
     });
   }
-  const dossier = { s, c, inspect };
+  function generateCover() {
+    void run(async () => {
+      const next = await api.generateCoverVideo(c.id);
+      setGame((prev) => ({ ...prev, c: { ...prev.c, ...coverFields(next) } }));
+    });
+  }
+  function activateVideo(url: string) {
+    void run(async () => {
+      await update({ active_video_url: url });
+      show();
+    });
+  }
+  const dossier = { s, c, inspect, busy, activateVideo, generateCover: isAdmin || c.is_owner ? generateCover : undefined };
   return (
     <main
       className={"stage" + (scene ? " scene" : "") + (collapsed ? " collapsed" : "")}
@@ -381,6 +521,10 @@ function Player({
           alt=""
         />
       )}
+      {videoBg && (
+        <video key={videoBg} src={videoBg} className="backdrop active-bg object-cover"
+          autoPlay muted={videoMuted} loop playsInline aria-hidden />
+      )}
       <div className="vignette" />
       <div className="stage-inner">
         <header className="stage-nav">
@@ -392,7 +536,26 @@ function Player({
             <span className="truncate">{c.name}</span>
           </button>
           <span className="story-title truncate">{c.title}</span>
-          <div className="ml-auto flex items-center gap-2">
+          <div className="ml-auto flex min-w-0 items-center gap-2 overflow-x-auto">
+            {wallet.badge}
+            {videoBg && (
+              <>
+                <button className="icon" title="开关动态背景环境音" aria-pressed={!videoMuted}
+                  onClick={() => setAudibleVideo(videoMuted ? videoBg : undefined)}>
+                  {videoMuted ? <VolumeX /> : <Volume2 />}
+                </button>
+                <button className="icon" title="切换回静态背景" aria-pressed={true} disabled={busy}
+                  onClick={() => run(async () => {
+                    await update({ active_video_url: "" });
+                    setAudibleVideo(undefined);
+                  })}>
+                  <Film />
+                </button>
+              </>
+            )}
+            {isAdmin && (
+              <a href="/admin" className="icon" title="运营后台" aria-label="运营后台"><Activity /></a>
+            )}
             <button
               className="icon"
               title={titles.settings}
@@ -441,7 +604,7 @@ function Player({
               </aside>
             ))}
           <section className="chat glass">
-            <p className="compliance">虚构剧情 · 所有角色均设定为 18 周岁以上成年人 · 本地存档未加密</p>
+            <p className="compliance">虚构剧情 · 所有角色均设定为 18 周岁以上成年人 · 平台保留服务运行日志以保障体验</p>
             <details className="summary">
               <summary>
                 <Eye />
@@ -461,6 +624,12 @@ function Player({
               session={s}
               pending={pending}
               partial={partial}
+              statusLabel={statusLabel}
+              rewind={rewind}
+              branch={(mid) => {
+                setBranchPoint(mid);
+                show("branch");
+              }}
               busy={busy}
               edit={edit}
               pin={(text) => {
@@ -476,6 +645,7 @@ function Player({
               busy={busy}
               pending={!!pending}
               send={send}
+              stop={stop}
               open={open}
               toggle={() => run(() => update({ scene_play_mode: !scene }))}
               inspire={async () => {
@@ -566,33 +736,44 @@ function Player({
               s={s}
               busy={busy}
               save={(draft) => run(async () => {
-                setGame({ c, s: await api.saveMemory(s.id, draft) });
+                applySnapshot({ c, s: await api.saveMemory(s.id, draft) });
                 show();
                 notify(["记忆档案已保存"]);
               })}
               consolidate={() => run(async () => {
-                setGame({ c, s: await api.consolidateMemory(s.id) });
+                applySnapshot({ c, s: await api.consolidateMemory(s.id) });
               })}
             />
           )}
           {panel === "timeskip" && <TimeSkip s={s} busy={busy} onTrigger={checkTime} />}
           {panel === "phone" && phone && <PhoneView phone={phone} />}
-          {panel === "photo" && photo && <Photo moment={photo} />}
+          {panel === "photo" && photo && (
+            <Photo moment={photo} busy={busy}
+              animate={() => run(async () => {
+                const next = await api.animateMoment(s.id, photo.id);
+                setGame((prev) => ({
+                  ...prev,
+                  s: { ...prev.s, moments: prev.s.moments.map((m) => m.id === next.id ? next : m) },
+                }));
+              })}
+              activate={activateVideo}
+            />
+          )}
           {panel === "branch" && (
             <WhatIf
               busy={busy}
               branch={(premise) =>
-                run(async () => router.push(playUrl((await api.branch(s.id, premise)).id)))
+                run(async () => router.push(playUrl((await api.branch(s.id, premise, branchPoint)).id)))
               }
             />
           )}
-          {panel === "timelines" && <HistoryList rows={rows} activeId={s.id} />}
+          {panel === "timelines" && <HistoryList rows={rows} activeId={s.id} onDelete={deleteSession} />}
           {(panel === "diary" || panel === "album") && (
             <Notebook
               s={s}
               album={panel === "album"}
               select={(m) => {
-                setPhoto(m);
+                setPhotoId(m.id);
                 show("photo", "album");
               }}
             />
@@ -665,6 +846,7 @@ function Player({
           )}
         </Modal>
       )}
+      {wallet.dialogs}
     </main>
   );
 }

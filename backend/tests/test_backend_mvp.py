@@ -5,6 +5,8 @@ import io
 import json
 import re
 import sys
+import time
+from threading import Event
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -13,20 +15,28 @@ from xml.etree import ElementTree
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from fastapi import HTTPException
 from PIL import Image, PngImagePlugin
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import auth, config, db
 from app.core import embedding_client, lorebook
-from app.core.llm_router import LLMRouter, resolve_channels
+from app.core.llm_router import LLMRouter, SmartDramaFallback, resolve_channels
 from app.core.lorebook import scan_lorebook
-from app.core.prompt_engine import build_prompt, parse_choices
+from app.core.prompt_engine import build_prompt, parse_choices, render
 from app.main import Game, app
-from app.seed_data import BUILTINS
+from app.seed_data import BUILTINS, LORE_ALTERNATIVES, PERSONAS
 from app.services import state_machine as state
-from app.services import memory_service, polaroid_service, proactive_service, tts_service
+from app.services import wallet_service as wallet, safety_service as safety
+from app.services import memory_service, polaroid_service, proactive_service, tts_service, video_service
 
 LU, XIE, KAEL = "char_luchenzhou", "char_xielin", "char_kael"
+SHEN, PEI, EVE = "char_shenqichi", "char_peijinxue", "char_eve"
+FEMALE_SPEAKERS = {
+    SHEN: "zh_female_meilinvyou_saturn_bigtts",
+    PEI: "zh_female_vv_uranus_bigtts",
+    EVE: "zh_female_xiaohe_uranus_bigtts",
+}
 
 
 @pytest.fixture(autouse=True)
@@ -87,8 +97,10 @@ def assert_prose(text):
 def test_seed_profiles(client):
     db.init_db()
     cards = client.get("/api/characters").json()
-    assert [c["id"] for c in cards] == [LU, XIE, KAEL]
-    assert [c["title"] for c in cards] == ["晚宴上的刺眼钻戒", "零号禁区审讯室", "霓虹雨夜的危险契约"]
+    assert len(BUILTINS) == 6
+    assert [c["id"] for c in cards] == [LU, XIE, KAEL, SHEN, PEI, EVE]
+    assert [c["title"] for c in cards] == ["晚宴上的刺眼钻戒", "零号禁区审讯室", "霓虹雨夜的危险契约",
+                                          "压轴拍品是你的旧怀表", "诏狱红烛夜的私印", "午夜清吧的越界共感"]
     assert len(client.get("/api/personas").json()) == 2
     with db.connect() as conn:
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
@@ -97,6 +109,12 @@ def test_seed_profiles(client):
         script = profile["first_message"]
         assert 700 <= len(script) <= 1000 and script.count("⸻") == 2
         assert_prose(script)
+        for persona in PERSONAS:
+            rendered = render(script, original, persona)
+            assert 700 <= len(rendered) <= 1000
+            if original["id"] in FEMALE_SPEAKERS:
+                assert persona["name"] in rendered
+            assert_prose(rendered)
         assert len(profile["synopsis"]) >= 180
         assert len(entries) == card["secret_count"] == card["lorebook_count"] == len(profile["lorebook"]) == 8
         assert not {"stage_secrets", "phone_templates", "chapter1_diary_template", "chapter2_teaser"} & profile.keys()
@@ -104,16 +122,108 @@ def test_seed_profiles(client):
         assert not re.search("第一章|第二章|通关|好感达到", str(profile))
         assert all(not e["is_unlocked"] and "content" not in e for e in profile["lorebook"])
         assert set(original["stage_secrets"]) == {"stage0", "stage1", "stage2"}
+        assert original["phone_templates"].keys() == original["stage_secrets"].keys()
+        if original["id"] in FEMALE_SPEAKERS:
+            copy = str((original, entries, [LORE_ALTERNATIVES[e["id"]] for e in entries]))
+            assert not re.search("第一章|第二章|通关|好感达到", copy)
+            safety.enforce_hard_safety(copy)
+            assert [e["min_affection"] for e in entries] == [-20] * 5 + [26, 26, -20]
         ElementTree.fromstring(profile["avatar_svg"])
         for e in entries:
             assert_prose(e["demo_reaction"])
             for keyword in e["keywords"]:
+                assert scan_lorebook(entries, keyword, 100) == [e]
                 assert e in scan_lorebook(entries, keyword, e["min_affection"])
                 assert e not in scan_lorebook(entries, keyword, e["min_affection"] - 1)
 
 
+def test_upgrade_builtin_cast(monkeypatch):
+    with monkeypatch.context() as old:
+        old.setattr(db, "BUILTINS", BUILTINS[:3])
+        db.init_db()
+    with db.connect(write=True) as conn:
+        db.update(conn, "characters", LU, {"cover_video_url": "/api/uploads/existing.mp4"})
+        db.update(conn, "lorebook_entries", LU + "_lore_1", {"content": "保留原文"})
+        original = db.query(conn, "SELECT * FROM characters ORDER BY rowid")
+        lore = db.query(conn, "SELECT * FROM lorebook_entries ORDER BY rowid")
+        assert [c["id"] for c in original] == [LU, XIE, KAEL] and len(lore) == 24
+    db.init_db()
+    with db.connect(write=True) as conn:
+        upgraded = db.query(conn, "SELECT * FROM characters ORDER BY rowid")
+        assert upgraded[:3] == original and [c["id"] for c in upgraded[3:]] == [SHEN, PEI, EVE]
+        assert db.query(conn, "SELECT * FROM lorebook_entries ORDER BY rowid")[:24] == lore
+        assert conn.execute("SELECT COUNT(*) FROM lorebook_entries").fetchone()[0] == 48
+        conn.execute("DELETE FROM lorebook_entries WHERE id=?", (XIE + "_lore_8",))
+    db.init_db()
+    db.init_db()
+    with db.connect() as conn:
+        assert db.query(conn, "SELECT * FROM characters ORDER BY rowid") == upgraded
+        assert {row["id"] for row in conn.execute("SELECT id FROM lorebook_entries")} == {
+            entry["id"] for _, entries in BUILTINS for entry in entries}
+        assert all(db.get(conn, "lorebook_entries", e["id"]) == e for e in lore)
+
+
+def test_female_speakers_and_artwork():
+    assert {cid: tts_service.speaker_for({"id": cid}) for cid in FEMALE_SPEAKERS} == FEMALE_SPEAKERS
+    assert len(set(FEMALE_SPEAKERS.values())) == 3
+    public = Path(__file__).resolve().parents[2] / "frontend" / "public"
+    for cid in FEMALE_SPEAKERS:
+        for stem, size in [(cid, (512, 1024)), (cid.replace("char_", "scene_"), (1254, 416))]:
+            with Image.open(public / f"{stem}.webp") as image:
+                image.load()
+                assert (image.format, image.mode, image.size) == ("WEBP", "RGB", size)
+
+
+def test_offline_pronouns_and_lore_swipes():
+    for c, entries in BUILTINS:
+        who, wrong = ("她", "他") if c["id"] in FEMALE_SPEAKERS else ("他", "她")
+        session = dict(state.initial(c), pinned_memories=["记得那天"])
+        for text, angle in [("你疼吗？", 0), ("别碰", 0), ("晚安", 1)]:
+            reply = SmartDramaFallback.respond(c, PERSONAS[0], session, text, [], 1, angle)
+            assert who in reply and wrong not in reply
+        for entry in entries:
+            reply = SmartDramaFallback.respond(c, PERSONAS[1], session, "然后呢？", [entry], 1, angle=1)
+            assert_prose(reply)
+            assert reply.endswith(f'"{LORE_ALTERNATIVES[entry["id"]]}"')
+    for fields in [{"tags": ["女指挥使"]}, {"synopsis": "她开了一间画廊。"}]:
+        c = dict(id="custom", name="阿迟", **fields)
+        assert "她抬起眼" in SmartDramaFallback.respond(c, PERSONAS[0], session, "你疼吗？", [], 0)
+
+
+@pytest.mark.parametrize("cid,first,last,early_voice,late_voice,place,item", [
+    (SHEN, "怀表和画廊", "债务", "利息", "把表拨到现在", "藏品室", "旗袍"),
+    (PEI, "路引和红烛", "瓷瓶", "供状上你的姓名", "家书", "渡口", "护腕"),
+    (EVE, "神经线和备份", "账单", "计费器", "唱片", "吧台", "目镜"),
+])
+def test_female_story_milestones(client, cid, first, last, early_voice, late_voice, place, item):
+    s = start(client, cid)
+    phone = path(s) + "/phone"
+    c, entries = next(pair for pair in BUILTINS if pair[0]["id"] == cid)
+    assert client.get(phone).json()["unsent_drafts"] == c["phone_templates"]["stage0"]["unsent_drafts"]
+    early = turn(client, s, first)
+    assert early["new_diary"]["milestone_tag"] == "stage1_wavering"
+    assert early_voice in early["new_diary"]["content"]
+    assert entries[0]["content"].split("。")[0].replace("她", "我").replace("玩家", "你") in early["new_diary"]["content"]
+    assert client.get(phone).json()["unsent_drafts"] == c["phone_templates"]["stage1"]["unsent_drafts"]
+    late = turn(client, s, last)
+    assert late["new_diary"]["milestone_tag"] == "stage2_devotion"
+    assert late_voice in late["new_diary"]["content"]
+    assert client.get(phone).json()["unsent_drafts"] == c["phone_templates"]["stage2"]["unsent_drafts"]
+    for photo, index in [(late["new_polaroid"], 4), (post(client, path(s) + "/polaroid"), 3)]:
+        assert photo["polaroid_note"] == polaroid_service.PALETTES[cid][index]
+        svg = base64.b64decode(photo["image_url"].split(",", 1)[1])
+        assert photo["polaroid_note"] in "".join(ElementTree.fromstring(svg).itertext())
+    if cid == SHEN:
+        assert "披肩" in turn(client, s, "披上披肩")["session"]["character_outfit"]
+        assert "披肩" not in turn(client, s, "取下披肩")["session"]["character_outfit"]
+    moved = turn(client, s, f"取下{item}，和我去{place}")["session"]
+    assert moved["current_location"] == place and item not in moved["character_outfit"]
+    assert turn(client, s, "重新戴上")["session"]["character_outfit"] == s["character_outfit"]
+
+
 def test_settings_health_cors(client):
-    assert client.get("/api/health").json() == dict(ok=True, live_llm_configured=False, live_image_configured=False)
+    assert client.get("/api/health").json() == dict(ok=True, live_llm_configured=False, live_image_configured=False,
+                                                      live_video_configured=False)
     assert client.get("/api/health", headers={"Origin": "http://localhost:3000"}).headers["access-control-allow-origin"] == "*"
     public = post(client, "/api/settings", api_key="llm-key-123456", image_api_key="img-key-456789",
                   base_url="https://test.invalid/v1", rp_standard_model="test-standard",
@@ -152,7 +262,9 @@ def test_persona_session_controls_and_history(client):
 
 
 @pytest.mark.parametrize("cid,keyword,clue", [(LU, "你西装口袋里装的是胃药吗？", "进口胃药"),
-                                             (XIE, "这是谁的怀表？", "旧怀表"), (KAEL, "看看冰箱", "草莓罐头")])
+                                             (XIE, "这是谁的怀表？", "旧怀表"), (KAEL, "看看冰箱", "草莓罐头"),
+                                             (SHEN, "怀表", "零一号"), (PEI, "路引", "朱砂私印"),
+                                             (EVE, "神经线", "耳后")])
 def test_lore_gameplay(client, cid, keyword, clue):
     s = start(client, cid)
     r = turn(client, s, keyword)
@@ -163,6 +275,10 @@ def test_lore_gameplay(client, cid, keyword, clue):
     assert r["session"]["tension"] != s["tension"]
     assert len(r["newly_triggered_lores"]) == 1 and clue in r["newly_triggered_lores"][0]["title"]
     assert r["newly_triggered_lores"] == a["triggered_lores"]
+    rolled = post(client, path(s) + "/messages/" + r["assistant_message"]["id"] + "/reroll")
+    alternate = state.active(rolled["message"])["content"]
+    assert_prose(alternate)
+    assert LORE_ALTERNATIVES[a["triggered_lores"][0]["id"]] in alternate
     assert not turn(client, s, keyword)["newly_triggered_lores"]
     profile = client.get("/api/characters/" + cid, params={"session_id": s["id"]}).json()
     unlocked = [e for e in profile["lorebook"] if e["is_unlocked"]]
@@ -355,7 +471,7 @@ def test_import_card(client, field, compressed):
                                           ("bad.json", b'{"data":null}'), ("bad.txt", b"hi")])
 def test_bad_card(client, filename, raw):
     assert client.post("/api/characters/import", files={"file": (filename, raw)}).status_code == 422
-    assert len(client.get("/api/characters").json()) == 3
+    assert len(client.get("/api/characters").json()) == len(BUILTINS)
 
 
 def test_public_card_lore_does_not_unlock_secret_milestones(client):
@@ -452,7 +568,7 @@ def test_refusal_switch_and_choices(client, monkeypatch, stream):
     res = client.post(path(s) + "/messages", json={"content": "你在等谁", "stream": stream})
     if stream:
         events = read_sse(res)
-        assert "".join(data["content"] for _, data in events[:-1]) == prose
+        assert "".join(data["content"] for kind, data in events if kind == "chunk") == prose
         payload = events[-1][1]
     else:
         payload = res.json()
@@ -634,7 +750,7 @@ def test_live_state_and_lore_apply_once(client, monkeypatch, stream):
     if stream:
         events = read_sse(res)
         assert events[-1][0] == "done"
-        assert "".join(data["content"] for _, data in events[:-1]) == prose
+        assert "".join(data["content"] for kind, data in events if kind == "chunk") == prose
         result = events[-1][1]
     else:
         result = res.json()
@@ -706,6 +822,10 @@ def test_explicit_refusal_only_switches_distinct_model(client, monkeypatch):
     post(client, "/api/settings", rp_limitless_model="a")
     events = read_sse(client.post(url, json={"content": "再说一次", "stream": True}))
     assert events[0][0] == "error" and "拒绝" in events[0][1]["detail"] and calls == ["a", "b", "a"]
+    overview = client.get("/api/admin/overview").json()
+    assert overview["kpis"]["refusal_count_window"] == 2 and overview["kpis"]["failover_count_window"] == 1
+    assert overview["recent_alerts"][0]["status"] == "refusal_blocked"
+    assert overview["models"][0]["refusal_rate"] == 100 and overview["models"][0]["failover_rate"] == 50
 
 
 def test_inspiration_uses_recent_active_dialogue(client, monkeypatch):
@@ -865,7 +985,13 @@ def test_gateway_tts_speakers_cache_and_offline(client, monkeypatch):
         assert result == {"provider": "doubao-seed-tts-2.0", "audio_url": f"https://audio.invalid/{i}.mp3"}
         assert speak(cid) == result
         assert calls[-1] == (f"zh_male_{speaker}_uranus_bigtts", "再见")
+    with db.connect() as conn:
+        assert [r[0] for r in conn.execute("SELECT status FROM telemetry_events WHERE kind='tts' ORDER BY created_at")] == (
+            ["offline"] * 2 + ["ok", "cache_hit"] * 3)
 
+    for cid, speaker in FEMALE_SPEAKERS.items():
+        speak(cid)
+        assert calls[-1] == (speaker, "再见")
     for fields, speaker in [({"tags": ["女性"]}, "zh_female_vv_uranus_bigtts"),
                             ({"description": "She is a doctor."}, "zh_female_vv_uranus_bigtts"),
                             ({"description": "医生"}, "zh_male_dayi_saturn_bigtts")]:
@@ -873,7 +999,7 @@ def test_gateway_tts_speakers_cache_and_offline(client, monkeypatch):
         card = client.post("/api/characters/import", files={"file": ("card.json", raw)}).json()
         speak(card["id"], "好" * 501 + str(len(calls)))
         assert calls[-1] == (speaker, "好" * 500)
-    assert len(calls) == 5  # Both female cards share the same speaker and normalized line.
+    assert len(calls) == len(BUILTINS) + 2  # Both female cards share the same speaker and normalized line.
     post(client, "/api/settings", clear_api_key=True)
     assert speak(LU) == offline
 
@@ -885,6 +1011,8 @@ def test_tts_errors_are_not_cached(client, monkeypatch):
     mock_gateway(monkeypatch, lambda request: next(responses))
     for expected in [503, 502, 502]:
         assert client.post("/api/tts", json={"character_id": LU, "text": "再见"}).status_code == expected
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM telemetry_events WHERE kind='tts' AND status='error'").fetchone()[0] == 3
 
 
 def test_gateway_polaroid_and_background(client, monkeypatch):
@@ -892,7 +1020,7 @@ def test_gateway_polaroid_and_background(client, monkeypatch):
     assert client.get("/api/health").json()["live_image_configured"]
     s = start(client, XIE)
     portrait = Path(__file__).resolve().parents[2] / "frontend" / "public" / f"{XIE}.webp"
-    data = base64.b64encode(b"image bytes").decode()
+    data = base64.b64encode(b"\x89PNGimage bytes").decode()
 
     def provider(request):
         assert str(request.url) == GATEWAY + "/v1beta/models/gemini-3.1-flash-image-preview:generateContent"
@@ -911,8 +1039,11 @@ def test_gateway_polaroid_and_background(client, monkeypatch):
 
     mock_gateway(monkeypatch, provider)
     photo = post(client, path(s) + "/polaroid")
-    assert photo["image_url"] == "data:image/png;base64," + data
+    assert re.fullmatch(r"/api/uploads/photo_[a-f0-9]{32}\.png", photo["image_url"])
+    assert client.get(photo["image_url"]).content == base64.b64decode(data)
     assert client.get(path(s)).json()["active_bg_url"] == photo["image_url"]
+    event, = client.get("/api/admin/sessions/" + s["id"]).json()["telemetry"]
+    assert event["kind"] == "polaroid" and event["status"] == "ok"
 
 
 @pytest.mark.parametrize("mime", ["image/jpeg", "image/png", "image/webp", None])
@@ -930,12 +1061,13 @@ def test_gateway_avatar_and_image_key_override(client, monkeypatch, mime):
         assert request.headers["x-goog-api-key"] == "image-only"
         parts = json.loads(request.content)["contents"][0]["parts"]
         assert parts[1:] == ([{"inlineData": {"mimeType": mime, "data": "YWJj"}}] if mime else [])
-        content = {"parts": [{"inlineData": {"data": "eHl6"}}]}
+        content = {"parts": [{"inlineData": {"data": base64.b64encode(b"\xff\xd8jpeg").decode()}}]}
         return httpx.Response(200, json={"candidates": [{"content": content}]})
 
     mock_gateway(monkeypatch, provider)
     s = start(client, cid)
-    assert post(client, path(s) + "/polaroid")["image_url"] == "data:image/jpeg;base64,eHl6"
+    url = post(client, path(s) + "/polaroid")["image_url"]
+    assert url.endswith(".jpg") and client.get(url).content == b"\xff\xd8jpeg"
 
 
 def test_gateway_preserves_saved_key_scope(client):
@@ -1026,6 +1158,8 @@ def test_auth_lifecycle():
         assert post(c, "/api/auth/logout") == {"ok": True} and auth.COOKIE_NAME not in c.cookies
         assert c.get("/api/sessions", headers={"Authorization": "Bearer " + token}).status_code == 401
         res = post(c, "/api/auth/login", **(creds | {"username": "alice"}))
+        assert res["user"]["last_active_at"] > user["last_active_at"]
+        user["last_active_at"] = res["user"]["last_active_at"]
         assert res["user"] == user and res["token"] != token
         c.cookies.clear()
         c.headers["Authorization"] = "bEaReR " + res["token"]
@@ -1047,7 +1181,7 @@ def test_bearer_logout_only_revokes_current_session(client):
 def test_guest_boundaries(client):
     s = start(client)
     with TestClient(app) as guest:
-        assert len(guest.get("/api/characters").json()) == 3
+        assert len(guest.get("/api/characters").json()) == len(BUILTINS)
         assert guest.get("/api/characters/" + LU).status_code == 200
         for url in ("/api/personas", "/api/sessions", "/api/bookmarks", path(s), path(s) + "/phone",
                     f"/api/characters/{LU}?session_id={s['id']}"):
@@ -1086,8 +1220,8 @@ def test_private_characters_and_bookmarks(client, player):
         assert client.post("/api/sessions", json={"character_id": cid}).status_code == 404
         assert client.post("/api/tts", json={"character_id": cid, "text": "hello"}).status_code == 404
         assert client.put("/api/bookmarks/" + cid).status_code == 404
-    assert len(client.get("/api/characters").json()) == 3
-    assert len(player.get("/api/characters").json()) == 5
+    assert len(client.get("/api/characters").json()) == len(BUILTINS)
+    assert len(player.get("/api/characters").json()) == len(BUILTINS) + 2
     url = "/api/bookmarks/" + LU
     for _ in range(2):
         assert player.put(url).json() == {"character_ids": [LU]}
@@ -1226,7 +1360,8 @@ def test_memory_editor_extraction_consolidation_and_ownership(client, player):
     assert "明天" in str(sheet["open_threads"])
     for _ in range(3):
         result = turn(client, s, "继续说")
-    assert result["session"]["memory_updated_turn"] == 4
+    assert result["session"]["turn_count"] == 4
+    assert client.get(path(s)).json()["memory_updated_turn"] == 4
     assert client.patch(url, json={"memory_sheet": {}}).json()["memory_sheet"] == memory_service.empty_sheet()
     merged = post(client, url + "/consolidate")
     assert "我对花生过敏" in merged["memory_sheet"]["user_profile"]
@@ -1383,6 +1518,9 @@ def test_dual_gateway_filter_failover_and_explicit_mode(client, monkeypatch, str
     response = client.post(path(s) + "/messages", json={"content": "你好", "stream": stream})
     result = read_sse(response)[-1][1] if stream else response.json()
     assert state.active(result["assistant_message"])["content"] == "窗边有人。"
+    events = client.get("/api/admin/sessions/" + s["id"]).json()["telemetry"]
+    assert [(e["provider_host"], e["status"]) for e in events if e["kind"] == "rp_turn"] == [
+        ("one.invalid", "refusal_failover"), ("two.invalid", "ok")]
     client.patch(path(s), json={"limitless_mode": True})
     turn(client, s, "再说一次")
     assert calls == [(primary + "/chat/completions", "Bearer first", "shared")] + [
@@ -1448,7 +1586,7 @@ def test_late_stream_filter_never_splices_other_gateway(monkeypatch):
     assert calls == ["api.openai.com"]
 
 
-@pytest.mark.parametrize("cid", [LU, XIE, KAEL])
+@pytest.mark.parametrize("cid", [LU, XIE, KAEL, SHEN, PEI, EVE])
 def test_waiting_messages_phone_cap_replay_and_reset(client, cid):
     s = start(client, cid)
     endpoint = path(s) + "/proactive-check"
@@ -1462,11 +1600,15 @@ def test_waiting_messages_phone_cap_replay_and_reset(client, cid):
     assert_prose(v["content"])
     assert s["current_location"] in v["content"] and s["character_name"].split()[0] in v["content"]
     assert v["state_delta"]["proactive"] and len(v["choices"]) == 3
+    assert proactive_service.BEATS[cid][1] in v["content"]
+    if cid in FEMALE_SPEAKERS:
+        assert "她" in str(v["choices"]) and "他" not in str(v["choices"])
     assert first["session"]["tension"] == min(100, played["tension"] + 3)
     assert first["session"]["trust"] == played["trust"]
     assert post(client, endpoint)["reason"] == "idle_too_short"
     second = post(client, endpoint, simulate_minutes=180)
     assert second["elapsed_label"] == "3 小时后 · 夜色渐深"
+    assert proactive_service.BEATS[cid][2] in state.active(second["message"])["content"]
     waiting = second["session"]
     assert waiting["turn_count"] == 1 and waiting["trust"] == played["trust"] - 1
     assert waiting["affection"] == played["affection"] and waiting["proactive_count_since_reply"] == 2
@@ -1561,3 +1703,1057 @@ def test_chunk_write_rolls_back_with_stale_turn(client, monkeypatch):
     unchanged = client.get(path(s)).json()
     assert unchanged["messages"] == original["messages"]
     assert unchanged["memory_sheet"] == original["memory_sheet"] and unchanged["memory_chunks_count"] == 0
+
+
+def test_photo_storage_validation_and_webp(client, monkeypatch):
+    save = polaroid_service._save_photo
+    for mime, payload in [("image/png", "!"), ("image/svg+xml", "YWJj"), ("image/webp", "UklGRg=="),
+                          ("image/jpeg", "iVBORw==")]:
+        assert save(mime, payload) is None
+    assert not config.uploads_dir().exists()
+    raw = b"RIFF1234WEBP" + bytes(100_000)
+    post(client, "/api/settings", image_api_key="demo")
+    mock_gateway(monkeypatch, lambda req: httpx.Response(200, json={
+        "data": [{"b64_json": base64.b64encode(raw).decode()}]}))
+    s = start(client)
+    url = post(client, path(s) + "/polaroid")["image_url"]
+    assert re.fullmatch(r"/api/uploads/photo_[a-f0-9]{32}\.webp", url)
+    response = client.get(url)
+    assert response.content == raw and response.headers["content-type"] == "image/webp"
+    assert len(client.get(path(s)).content) < len(raw)
+    assert client.get(url.replace("webp", "svg")).status_code == 404
+
+
+def test_rewind_replay_and_delete_branch(client, player):
+    s = start(client)
+    url = path(s) + "/messages/"
+    assert client.delete(url + s["messages"][0]["id"]).status_code == 422
+    first = turn(client, s, "你好")
+    second = turn(client, s, "去露台，脱下西装吧。我想和你去冰岛。")
+    for _ in range(12):
+        turn(client, s, "继续")
+    assert client.get(path(s)).json()["memory_chunks_count"] > 0
+    child = post(client, path(s) + "/what-if", premise="雨停了", upto_message_id=first["assistant_message"]["id"])
+    assert child["turn_count"] == 1 and len(child["messages"]) == 5
+    target = url + second["assistant_message"]["id"]
+    assert player.delete(target).status_code == player.delete(path(s)).status_code == 404
+    rewound = client.delete(target).json()
+    for key in ("turn_count", "triggered_lore_ids", "affection", "current_location", "character_outfit", "trust"):
+        assert rewound[key] == first["session"][key]
+    assert len(rewound["messages"]) == 3 and rewound["memory_chunks_count"] == 0
+    assert rewound["memory_updated_turn"] == 1 and "冰岛" not in str(rewound["memory_sheet"])
+    assert client.delete(url + first["user_message"]["id"]).json()["turn_count"] == 0
+    assert turn(client, s, "继续")["assistant_message"]["seq"] == 3
+    assert client.delete(path(s)).json() == {"ok": True}
+    assert client.get(path(s)).status_code == 404
+    assert client.get(path(child)).json()["parent_session_id"] is None
+
+
+def test_delete_character(client, player):
+    assert client.delete("/api/characters/" + LU).status_code == 403
+    card = client.post("/api/characters/import", files={"file": ("card.json", '{"name":"Joy"}')}).json()
+    cid = card["id"]
+    file = config.uploads_dir() / (cid + ".png")
+    file.parent.mkdir(exist_ok=True)
+    file.write_bytes(b"portrait")
+    client.put("/api/bookmarks/" + cid)
+    s = start(client, cid)
+    turn(client, s, "你好")
+    post(client, path(s) + "/polaroid")
+    url = "/api/characters/" + cid
+    assert player.delete(url).status_code == 403
+    assert client.delete(url).json() == {"ok": True}
+    assert not file.exists() and client.get(path(s)).status_code == client.get(url).status_code == 404
+    assert cid not in client.get("/api/bookmarks").json()["character_ids"]
+
+
+SEND_CODE = "/api/auth/email/send-code"
+VERIFY = "/api/auth/email/verify-login"
+
+
+def test_email_registration_verification_disabled_and_expiry(client):
+    email = "Alice@example.org"
+    creds = dict(username="alice", password="secret")
+    assert client.post("/api/auth/register", json=dict(creds, email="bad")).status_code == 422
+    user = post(client, "/api/auth/register", **creds, email=email)["user"]
+    assert not user["email_verified"] and user["email"] == email.lower()
+    assert client.post("/api/auth/register", json=dict(creds, username="bob", email=email.upper())).status_code == 409
+    assert post(client, "/api/auth/login", username=email.upper(), password="secret")["user"]["id"] == user["id"]
+    code = post(client, SEND_CODE, email=email)["dev_code"]
+    result = post(client, VERIFY, email=email.lower(), code=code)
+    assert result["user"]["id"] == user["id"] and result["user"]["email_verified"]
+    assert client.post(VERIFY, json=dict(email=email, code=code)).status_code == 401
+    with db.connect(write=True) as conn:
+        db.update(conn, "users", user["id"], {"is_disabled": True})
+        conn.execute("UPDATE email_codes SET created_at='2000-01-01T00:00:00+00:00'")
+    assert client.get("/api/auth/me", headers={"Authorization": "Bearer " + result["token"]}).status_code == 403
+    assert client.post("/api/auth/login", json=creds).status_code == 403
+    code = post(client, SEND_CODE, email=email)["dev_code"]
+    assert client.post(VERIFY, json=dict(email=email, code=code)).status_code == 403
+    with db.connect(write=True) as conn:
+        conn.execute("UPDATE email_codes SET expires_at='2000-01-01'")
+    assert client.post(VERIFY, json=dict(email=email, code=code)).status_code == 401
+
+
+def test_email_auto_register_rate_limit_and_remote_preview():
+    with TestClient(app) as c:
+        email = "a@example.org"
+        sent = post(c, SEND_CODE, email=email)
+        assert sent["expires_in"] == 600 and re.fullmatch("[0-9]{6}", sent["dev_code"])
+        assert c.post(SEND_CODE, json={"email": email.upper()}).status_code == 429
+        res = post(c, VERIFY, email=email, code=sent["dev_code"])
+        assert res["user"]["role"] == "admin" and res["user"]["email_verified"]
+        assert c.get("/api/auth/me").json()["user"] == res["user"]
+        post(c, "/api/auth/logout")
+        email = "other@example.org"
+        code = post(c, SEND_CODE, email=email)["dev_code"]
+        for _ in range(5):
+            wrong = "000000" if code != "000000" else "111111"
+            assert c.post(VERIFY, json=dict(email=email, code=wrong)).status_code == 401
+        assert c.post(VERIFY, json=dict(email=email, code=code)).status_code == 429
+        assert post(c, "https://public.invalid" + SEND_CODE, email="new@example.org")["dev_code"] is None
+
+
+@pytest.mark.parametrize("port", [465, 587])
+def test_smtp_secret_and_delivery(client, player, monkeypatch, port):
+    saved = post(client, "/api/settings", smtp_host="mail.invalid", smtp_port=port,
+                 smtp_user="sender@example.org", smtp_password="password-secret")
+    assert "smtp_password" not in saved and saved["masked_smtp_password"] == "****cret"
+    assert player.get("/api/settings").json()["masked_smtp_password"] == ""
+    calls = []
+
+    class Mail:
+        def __init__(self, host, p, timeout, **kwargs):
+            assert host == "mail.invalid" and timeout == 10 and p == port
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def starttls(self, **kwargs):
+            calls.append("tls")
+
+        def login(self, user, password):
+            assert password == "password-secret"
+            calls.append("login")
+
+        def send_message(self, message, to_addrs):
+            assert to_addrs == ["alice@example.org"]
+            calls.append(re.search(r"\d{6}", message.get_body(("plain",)).get_content())[0])
+
+    monkeypatch.setattr(auth.smtplib, "SMTP_SSL" if port == 465 else "SMTP", Mail)
+    sent = post(client, SEND_CODE, email="alice@example.org")
+    assert sent["delivery"] == "smtp" and sent["dev_code"] is None
+    assert calls[:-1] == (["login"] if port == 465 else ["tls", "login"])
+    with db.connect() as conn:
+        row = conn.execute("SELECT * FROM email_codes").fetchone()
+        assert row["code_preview"] is None and row["code_hash"] == auth.token_digest(row["email"] + ":" + calls[-1])
+    assert not post(client, "/api/settings", smtp_host="other.invalid",
+                    smtp_password=saved["masked_smtp_password"])["has_smtp_password"]
+
+
+@pytest.mark.parametrize("change", ["next_turn", "manual_edit", "delete"])
+def test_status_and_nonblocking_consolidation(client, monkeypatch, change):
+    from app import main
+    s = start(client)
+    frames = read_sse(client.post(path(s) + "/messages", json=dict(content="去露台，我想去冰岛。", stream=True)))
+    assert frames[-2][0] == "status" and "私密手记" in frames[-2][1]["label"]
+    assert frames[-1][0] == "done"
+    for _ in range(2):
+        turn(client, s, "继续")
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def slow(*args):
+        assert Game.load(s["id"]).session["turn_count"] == 4
+        started.set()
+        await asyncio.wait_for(gate.wait(), 3)
+        return {**memory_service.empty_sheet(), "user_profile": ["stale"]}
+
+    monkeypatch.setattr(memory_service, "consolidate_sheet_llm", slow)
+    fourth = turn(client, s, "继续")
+    assert fourth["session"]["turn_count"] == 4
+    client.portal.call(asyncio.wait_for, started.wait(), 1)
+    assert main._memory_tasks
+    if change == "next_turn":
+        turn(client, s, "第五轮")
+    elif change == "manual_edit":
+        patch = {"memory_sheet": {"user_profile": ["手动编辑"]}}
+        assert client.patch(path(s) + "/memory", json=patch).status_code == 200
+    else:
+        assert client.delete(path(s)).status_code == 200
+
+    async def release():
+        gate.set()
+        await asyncio.gather(*main._memory_tasks)
+
+    client.portal.call(release)
+    if change == "delete":
+        assert client.get(path(s)).status_code == 404
+        return
+    saved = client.get(path(s)).json()
+    assert "stale" not in str(saved["memory_sheet"])
+    if change == "manual_edit":
+        assert saved["memory_sheet"]["user_profile"] == ["手动编辑"]
+    else:
+        assert saved["turn_count"] == 5
+
+
+def test_user_upgrade_pragmas_and_activity(client):
+    with db.connect(write=True) as conn:
+        conn.executescript("""
+            DROP INDEX idx_users_email;
+            DROP TABLE email_codes;
+            ALTER TABLE users DROP COLUMN email;
+            ALTER TABLE users DROP COLUMN email_verified;
+            ALTER TABLE users DROP COLUMN is_disabled;
+            ALTER TABLE users DROP COLUMN last_active_at;
+        """)
+    db.init_db()
+    db.init_db()
+    with db.connect() as conn:
+        for pragma, expected in (("journal_mode", "wal"), ("busy_timeout", 5000),
+                                 ("synchronous", 1), ("temp_store", 2)):
+            assert conn.execute(f"PRAGMA {pragma}").fetchone()[0] == expected
+        assert conn.execute("SELECT 1 FROM sqlite_master WHERE name='idx_users_email'").fetchone()
+    user = client.get("/api/auth/me").json()["user"]
+    assert user["email"] is None and not user["email_verified"] and not user["is_disabled"]
+    assert user["last_active_at"] is None
+    result = turn(client, start(client), "你好")
+    assert client.get("/api/auth/me").json()["user"]["last_active_at"] == result["session"]["last_user_active_at"]
+
+
+def test_smtp_failure_does_not_expose_code(client, monkeypatch):
+    post(client, "/api/settings", smtp_host="mail.invalid", smtp_user="user", smtp_password="secret")
+
+    def failed(*args):
+        raise auth.smtplib.SMTPException("secret")
+
+    monkeypatch.setattr(auth, "_send_smtp", failed)
+    res = client.post(SEND_CODE, json={"email": "test@example.org"})
+    assert res.status_code == 502 and "secret" not in res.text
+    with db.connect() as conn:
+        assert not conn.execute("SELECT 1 FROM email_codes").fetchone()
+
+
+def test_preview_rejects_remote_peer_or_origin(client, monkeypatch):
+    monkeypatch.delenv("TIPSY_DEV_SHOW_CODE", raising=False)
+    with TestClient(app, base_url="http://localhost", client=("192.0.2.10", 50000)) as remote:
+        assert post(remote, SEND_CODE, email="guest@example.org")["dev_code"] is None
+        monkeypatch.setenv("TIPSY_DEV_SHOW_CODE", "1")
+        assert post(remote, SEND_CODE, email="dev@example.org")["dev_code"]
+        monkeypatch.delenv("TIPSY_DEV_SHOW_CODE")
+    with TestClient(app) as guest:
+        guest.headers["Origin"] = "https://public.invalid"
+        assert post(guest, SEND_CODE, email="cross@example.org")["dev_code"] is None
+
+
+ADMIN = "/api/admin"
+
+
+def test_admin_guards_and_revocation(client, player):
+    uid = player.get("/api/auth/me").json()["user"]["id"]
+    admin_id = client.get("/api/auth/me").json()["user"]["id"]
+    with TestClient(app) as guest:
+        for caller, status in ((guest, 401), (player, 403)):
+            for url in ("/overview", "/users", "/sessions", "/sessions/unknown", "/characters/stats"):
+                assert caller.get(ADMIN + url).status_code == status
+            assert caller.patch(ADMIN + "/users/" + uid, json={"role": "admin"}).status_code == status
+            assert caller.patch(ADMIN + "/characters/" + LU, json={"is_public": True}).status_code == status
+    for patch in ({"is_disabled": True}, {"role": "user"}):
+        assert client.patch(ADMIN + "/users/" + admin_id, json=patch).status_code == 422
+    url = ADMIN + "/users/" + uid
+    assert client.patch(url, json={"role": "admin"}).json()["role"] == "admin"
+    assert player.get(ADMIN + "/users").status_code == 200
+    assert client.patch(url, json={"role": "user"}).json()["role"] == "user"
+    assert player.get(ADMIN + "/users").status_code == 403
+    assert client.patch(url, json={"is_disabled": True}).json()["is_disabled"]
+    assert player.get("/api/sessions").status_code == 401
+    creds = dict(username="player", password="test-password")
+    assert player.post("/api/auth/login", json=creds).status_code == 403
+    assert client.get(ADMIN + "/users?role=disabled&q=PLAY").json()[0]["id"] == uid
+    assert not client.patch(url, json={"is_disabled": False}).json()["is_disabled"]
+    assert player.get("/api/sessions").status_code == 401
+    post(player, "/api/auth/login", **creds)
+    assert player.get("/api/sessions").status_code == 200
+    assert client.patch(url + "x", json={"role": "admin"}).status_code == 404
+
+
+def test_admin_xray_and_funnel(client, player):
+    start(client)
+    s = start(player)
+    sid = s["id"]
+    result = turn(player, s, "胃药")
+    msg = result["assistant_message"]
+    endpoint = path(s) + "/messages/" + msg["id"]
+    post(player, endpoint + "/reroll")
+    player.patch(endpoint, json={"edited_content": '他说 "SnowFall" 在这里'})
+    player.patch(endpoint, json={"active_index": 0})
+    post(player, path(s) + "/polaroid")
+    post(player, "/api/tts", character_id=LU, text="hello", session_id=sid)
+    assert client.post("/api/tts", json=dict(character_id=LU, text="hi", session_id=sid)).status_code == 404
+    assert client.get(path(s)).status_code == 404
+
+    def snapshot():
+        with db.connect() as conn:
+            return [db.query(conn, f"SELECT * FROM {table} ORDER BY rowid") for table in ("users", "sessions", "messages")]
+
+    before = snapshot()
+    users = client.get(ADMIN + "/users?sort=turns").json()
+    assert users[0]["username"] == "player" and users[0]["total_turns"] == 1
+    assert users[0]["favorite_character_name"] == "陆沉舟" and "password_hash" not in users[0]
+    params = dict(user_id=users[0]["id"], q='"snowfall"', character_id=LU,
+                  stage=result["session"]["stage"], limitless="false")
+    url = ADMIN + "/sessions"
+    data = client.get(url, params=params).json()
+    assert data["total"] == 1 and data["items"][0]["matched_excerpt"] == '他说 "SnowFall" 在这里'
+    for changes in (dict(limitless="true"), dict(character_id=KAEL), dict(offset=1), dict(q="absent-phrase")):
+        assert not client.get(url, params=params | changes).json()["items"]
+    res = client.get(url + "/" + sid)
+    assert "no-store" in res.headers["cache-control"] and "password_hash" not in res.text
+    detail = res.json()
+    assert detail["owner"]["id"] == users[0]["id"]
+    assert detail["messages"][-1]["active_index"] == 0 and len(detail["messages"][-1]["variants"]) == 3
+    assert detail["messages"][-1]["variants"][0]["content"] == msg["variants"][0]["content"]
+    assert len(detail["session"]["memory_sheet"]) == 4 and detail["moments"]
+    assert {e["is_unlocked"] for e in detail["character"]["lorebook"]} == {False, True}
+    events = detail["telemetry"]
+    assert [e["kind"] for e in events] == ["rp_turn", "reroll", "polaroid", "tts"]
+    assert all(e["user_id"] == users[0]["id"] and e["status"] == "offline" for e in events)
+    assert events[0]["prompt_tokens"] > 0 and events[0]["completion_tokens"] > 0
+    assert before == snapshot()
+    stats = next(c for c in client.get(ADMIN + "/characters/stats").json() if c["id"] == LU)
+    assert stats["session_count"] == stats["unique_users"] == 2
+    assert stats["reroll_rate"] == 100 and stats["extra_swipes"] == 2
+    assert any(e["unlock_rate"] == 50 for e in stats["lore_stats"])
+    dashboard = client.get(ADMIN + "/overview?days=0").json()
+    assert len(dashboard["daily_series"]) == 1 and dashboard["kpis"]["calls_window"] == 4
+    assert sum(stage["count"] for stage in dashboard["stage_funnel"]) == 2
+    assert dashboard["kpis"]["total_tokens_window"] > 0
+    assert len(client.get(ADMIN + "/overview?days=999").json()["daily_series"]) == 90
+
+
+def test_admin_character_promotion(client, player):
+    cid = post(player, "/api/characters/compile", hook="海边的秘密")["id"]
+    url = ADMIN + "/characters/"
+    assert client.patch(url + LU, json={"is_public": False}).status_code == 422
+    for public in (True, False):
+        data = client.patch(url + cid, json={"is_public": public}).json()
+        assert data["is_public"] is public and len(data["lore_stats"]) == 8
+        assert client.get("/api/characters/" + cid).status_code == (200 if public else 404)
+
+
+def test_admin_billing_usage_and_scrubbing(client, monkeypatch):
+    from app.services import telemetry_service as telemetry
+    cfg = config.Settings(api_key="secret1", image_api_key="secret2", smtp_password="secret3",
+                          limitless_api_key="secret4", base_url=GATEWAY + "/v1")
+    telemetry.record_event(cfg, kind="utility", provider_url="https://user:secret1@example.org/a?key=secret4",
+                           model="test", status="error", user_id="missing",
+                           error_detail="secret1 secret2 secret3 secret4" + "x" * 300)
+    assert telemetry.estimate_tokens("") == 0 and telemetry.estimate_tokens(["中文", "abcd"]) == 3
+    def provider(request):
+        if request.method == "GET":
+            assert str(request.url) == GATEWAY + "/v1/billing/apikey"
+            assert request.headers["authorization"] == "Bearer secret1"
+            return httpx.Response(200, json={"data": {"budgetLimit": "50", "budgetUsed": 9, "budgetRemaining": 41}})
+        if request.url.path.endswith("/embeddings"):
+            return httpx.Response(200, json={"data": [{"embedding": [1, 2]}]})
+        return httpx.Response(200, json=dict(choices=[dict(message=dict(content='{"ok":true}'))],
+                                              usage=dict(prompt_tokens=501, completion_tokens=78)))
+    mock_gateway(monkeypatch, provider)
+    monkeypatch.setattr(config, "settings", lambda: cfg)
+    asyncio.run(LLMRouter(cfg).json_completion("question", {}))
+    asyncio.run(embedding_client.embed_texts(cfg, ["中文"]))
+    data = client.get(ADMIN + "/overview").json()
+    assert data["billing"]["budget_remaining"] == 41
+    alert = data["recent_alerts"][0]
+    assert alert["provider_host"] == "example.org" and alert["user_id"] is None
+    assert len(alert["error_detail"]) == 240 and "secret" not in alert["error_detail"]
+    assert data["kpis"]["total_tokens_window"] == 580
+    assert data["kpis"]["error_count_window"] == 1
+    monkeypatch.setattr(db, "insert", lambda *args: 1/0)
+    telemetry.record_event(cfg, kind="utility", provider_url="local", model="test", status="ok")
+
+
+def test_admin_retention_email_and_proactive(client, player):
+    s = start(player)
+    uid = s["user_id"]
+    email = "cohort@example.org"
+    turn(player, s, "下雨了")
+    post(player, path(s) + "/proactive-check", simulate_minutes=45)
+    now = datetime.fromisoformat(db.now())
+    with db.connect(write=True) as conn:
+        db.update(conn, "users", uid, dict(email=email, created_at=(now - timedelta(days=2)).isoformat()))
+        conn.execute("UPDATE messages SET created_at=? WHERE session_id=? AND role='user'",
+                     ((now - timedelta(days=1)).isoformat(), s["id"]))
+    url = ADMIN + "/users/" + uid
+    assert client.patch(url, json={"email_verified": True}).json()["email_verified"]
+    post(player, SEND_CODE, email=email)
+    report = client.get(ADMIN + "/overview").json()
+    assert report["retention"][0] == dict(day=1, eligible=1, retained=1, rate=100)
+    assert report["kpis"]["proactive_messages_sent"] == 1
+    assert report["daily_series"][-2]["active_users"] == 1
+    assert report["pending_email_codes"][0]["email"] == email
+    assert client.get(ADMIN + "/sessions?q=COHORT").json()["total"] == 1
+    event = client.get(ADMIN + "/sessions/" + s["id"]).json()["telemetry"][-1]
+    assert event["kind"] == "proactive" and event["user_id"] == uid
+    with db.connect(write=True) as conn:
+        conn.execute("UPDATE email_codes SET used_at=?", (db.now(),))
+    assert not client.get(ADMIN + "/overview").json()["pending_email_codes"]
+
+
+MP4 = b"\x00\x00\x00\x18ftypisom" + bytes(64)
+
+
+def wait_video(client, endpoint, cover=False):
+    for _ in range(150):
+        data = client.get(endpoint).json()
+        status = data["cover_video_status"] if cover else data["moment"]["video_status"]
+        if status != "running":
+            return data
+        time.sleep(.01)
+    pytest.fail("Background video job did not finish")
+
+
+def test_video_reference_frame(client):
+    c = dict(id="unknown")
+    assert video_service.frame_data_uri(c, "data:image/svg+xml;base64,PHN2Zy8+") is None
+    assert video_service.frame_data_uri(c, "data:image/png;base64,broken") is None
+    buf = io.BytesIO()
+    Image.new("RGBA", (1600, 800), "blue").save(buf, format="PNG")
+    payload = base64.b64encode(buf.getvalue()).decode()
+    local = polaroid_service._save_photo("image/png", payload)
+    for source in (local, "data:image/png;base64," + payload):
+        uri, mime = video_service.frame_data_uri(c, source)
+        assert mime == "image/jpeg" and uri.startswith("data:image/jpeg;base64,")
+        with Image.open(io.BytesIO(base64.b64decode(uri.split(",")[1]))) as frame:
+            assert frame.size == (720, 360) and frame.mode == "RGB" and frame.format == "JPEG"
+
+
+def test_video_unified_live_photo_and_concurrent_chat(client, player, monkeypatch):
+    s, other = start(client), start(client)
+    m = post(client, path(s) + "/polaroid")
+    endpoint = path(s) + "/moments/" + m["id"]
+    assert client.post(endpoint + "/video").status_code == 422
+    assert player.get(endpoint).status_code == player.post(endpoint + "/video").status_code == 404
+    wrong = path(other) + "/moments/" + m["id"]
+    assert client.get(wrong).status_code == client.post(wrong + "/video").status_code == 404
+    settings = post(client, "/api/settings", image_base_url=GATEWAY, image_api_key="video-secret")
+    assert settings["video_model"] == "doubao-seedance-2-5" and settings["video_audio"]
+    assert client.get("/api/health").json()["live_video_configured"]
+    submissions, release = [], Event()
+
+    def provider(req):
+        if req.url.host == "cdn.invalid":
+            assert "authorization" not in req.headers
+            return httpx.Response(200, content=MP4)
+        assert req.headers["authorization"] == "Bearer video-secret"
+        body = json.loads(req.content)
+        if req.url.path == "/yz/v1/videos/generations":
+            submissions.append(body)
+            return httpx.Response(200, json=dict(success=True, data=dict(taskId="seed")))
+        assert req.url.path == "/yz/v1/videos/tasks/query" and body == {"taskId": "seed"}
+        data = dict(status="RUNNING")
+        if release.is_set():
+            data = dict(status="SUCCESS", videos=[dict(url="https://cdn.invalid/file?expires=1")],
+                        usage=dict(totalTokens=1100))
+        return httpx.Response(200, json=dict(success=True, data=data))
+
+    mock_gateway(monkeypatch, provider)
+    monkeypatch.setattr(video_service, "POLL_INTERVAL_SECONDS", .01)
+    monkeypatch.setattr(video_service, "MAX_POLLS", 500)
+    running = post(client, endpoint + "/video", custom_note="看向窗外")
+    assert running["video_status"] == "running" and running["video_task_id"] == "seed"
+    assert post(client, endpoint + "/video") == running
+    payload, = submissions
+    assert payload["model"] == settings["video_model"] and payload["durationSeconds"] == 5
+    assert payload["generationMode"] == "image_to_video" and payload["resolution"] == "720p"
+    assert payload["aspectRatio"] == "adaptive" and payload["generateAudio"] and not payload["watermark"]
+    assert payload["prompt"].endswith("看向窗外") and s["current_location"] in payload["prompt"]
+    ref, = payload["materialList"]
+    assert ref["role"] == "first_frame" and ref["value"].startswith("data:image/jpeg;base64,")
+    assert turn(client, s, "在看什么？")["session"]["turn_count"] == 1
+    branch = post(client, path(s) + "/what-if", premise="今晚没有下雨")
+    assert branch["moments"][0]["video_status"] is None
+    before = Game.load(s["id"])
+    assert client.get(endpoint).json()["moment"]["video_status"] == "running"
+    release.set()
+    done = wait_video(client, endpoint)
+    url = done["moment"]["video_url"]
+    assert done["moment"]["video_status"] == "ready" and url == done["active_video_url"]
+    assert re.fullmatch(r"/api/uploads/video_[a-f0-9]{32}\.mp4", url)
+    with db.connect(write=True) as conn:
+        before.check_version(conn)
+        before.save_state(conn)
+    assert client.get(path(s)).json()["active_video_url"] == url
+    assert (config.uploads_dir() / Path(url).name).read_bytes() == MP4
+    assert client.get(url).headers["content-type"] == "video/mp4"
+    partial = client.get(url, headers={"Range": "bytes=4-7"})
+    assert partial.status_code == 206 and partial.content == b"ftyp"
+    assert client.patch(path(other), json=dict(active_video_url=url)).status_code == 422
+    assert client.patch(path(s), json=dict(active_video_url="https://cdn.invalid/file")).status_code == 422
+    for clear in ("", None):
+        assert client.patch(path(s), json=dict(active_video_url=clear)).json()["active_video_url"] is None
+        assert client.patch(path(s), json=dict(active_video_url=url)).json()["active_video_url"] == url
+    branch = post(client, path(s) + "/what-if", premise="时间静止了")
+    assert branch["moments"][0]["video_url"] == branch["active_video_url"] == url
+    data = client.get("/api/admin/sessions/" + s["id"]).json()
+    assert data["moments"][0]["video_url"] == url
+    event, = [e for e in data["telemetry"] if e["kind"] == "video" and e["status"] == "ok"]
+    assert event["completion_tokens"] == 1100 and event["prompt_tokens"] > 0
+    assert event["provider_host"] == "gateway.invalid" and event["character_id"] == LU
+
+
+def test_video_happywan_scene_and_cover(client, player, monkeypatch):
+    s = start(client)
+    card = post(player, "/api/characters/compile", hook="海边的秘密")
+    post(client, "/api/settings", base_url=GATEWAY + "/v1", api_key="primary", video_model="happywan-prime",
+         video_audio=False)
+    submitted = []
+
+    def provider(req):
+        if req.url.host == "cdn.invalid":
+            return httpx.Response(200, headers={"content-type": "video/mp4"}, content=MP4)
+        assert req.headers["authorization"] == "Bearer primary"
+        if req.method == "POST":
+            assert req.url.path == "/yz/api/v1/services/aigc/video-generation/video-synthesis"
+            assert req.headers["X-DashScope-Async"] == "enable"
+            submitted.append(json.loads(req.content))
+            output = dict(task_id=f"wan{len(submitted)}")
+        else:
+            assert req.url.path == f"/yz/api/v1/tasks/wan{len(submitted)}"
+            output = dict(task_status="SUCCEEDED", video_url="https://cdn.invalid/file")
+        return httpx.Response(200, json=dict(output=output))
+
+    mock_gateway(monkeypatch, provider)
+    monkeypatch.setattr(video_service, "POLL_INTERVAL_SECONDS", .01)
+    m = post(client, path(s) + "/video")
+    assert m["video_status"] == "running" and m["image_url"] == f"/{LU}.webp"
+    assert wait_video(client, path(s) + "/moments/" + m["id"])["active_video_url"]
+    assert submitted[0]["input"]["media"][0]["type"] == "first_frame"
+    assert submitted[0]["parameters"] == dict(reference_task_type="auto", resolution="720P", ratio="adaptive",
+                                              duration=5, audio=False, watermark=False)
+    assert player.post(f"/api/characters/{LU}/cover-video").status_code == 403
+    for viewer, cid in ((client, LU), (player, card["id"])):
+        endpoint = f"/api/characters/{cid}"
+        assert post(viewer, endpoint + "/cover-video")["cover_video_status"] == "running"
+        result = wait_video(viewer, endpoint, cover=True)
+        assert result["cover_video_status"] == "ready" and viewer.get(result["cover_video_url"]).content == MP4
+        assert "动态立绘" in submitted[-1]["input"]["prompt"]
+    cover = client.get("/api/characters").json()[0]["cover_video_url"]
+    assert client.patch(path(s), json=dict(active_video_url=cover)).json()["active_video_url"] == cover
+    assert submitted[-1]["parameters"]["ratio"] == "3:4" and "media" not in submitted[-1]["input"]
+    models = client.get("/api/admin/overview").json()["models"]
+    assert any(m["kind"] == "video" and m["ok_calls"] == 3 for m in models)
+
+
+@pytest.mark.parametrize("status", ["FAILED", "PENDING", "SUCCESS", "rejected"])
+def test_video_errors(client, monkeypatch, status):
+    s = start(client)
+    post(client, "/api/settings", image_base_url=GATEWAY, image_api_key="secret", video_model="kling-3.0-turbo")
+    monkeypatch.setattr(video_service, "POLL_INTERVAL_SECONDS", .001)
+    monkeypatch.setattr(video_service, "MAX_POLLS", 2)
+
+    def provider(req):
+        if req.url.path.endswith("/generations"):
+            return httpx.Response(200, json=dict(success=status != "rejected", data=dict(taskId="kling"),
+                                                 message="rejected secret"))
+        return httpx.Response(200, json=dict(data=dict(status=status, videoUrl="file:///invalid",
+                                                       error=dict(message="failed secret"))))
+
+    mock_gateway(monkeypatch, provider)
+    if status == "rejected":
+        response = client.post(path(s) + "/video")
+        assert response.status_code == 502 and "secret" not in response.text
+        assert not client.get(path(s)).json()["moments"]
+    else:
+        m = post(client, path(s) + "/video")
+        result = wait_video(client, path(s) + "/moments/" + m["id"])
+        assert result["active_video_url"] is None and result["moment"]["video_status"] == "failed"
+        error = result["moment"]["video_error"]
+        assert error and "secret" not in error
+        if status == "PENDING":
+            assert "超时" in error
+    event, = client.get("/api/admin/sessions/" + s["id"]).json()["telemetry"]
+    assert event["status"] == "error" and event["kind"] == "video" and "secret" not in event["error_detail"]
+
+
+@pytest.mark.parametrize("content", [b"tiny", b"not a video", MP4 * 2])
+def test_video_invalid_download(monkeypatch, content):
+    monkeypatch.setattr(video_service, "MAX_VIDEO_BYTES", len(MP4))
+
+    async def download():
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, content=content))
+        async with httpx.AsyncClient(transport=transport) as client:
+            await video_service.download_mp4(client, "https://cdn.invalid/video")
+
+    with pytest.raises(ValueError):
+        asyncio.run(download())
+    assert not config.uploads_dir().exists()
+
+
+def test_video_migration_preserves_existing_album(client):
+    s = start(client)
+    photo = post(client, path(s) + "/polaroid")
+    with db.connect(write=True) as conn:
+        for table, prefix in (("moments", "video_"), ("characters", "cover_video_")):
+            for suffix in ("url", "status", "task_id", "error"):
+                conn.execute(f"ALTER TABLE {table} DROP COLUMN {prefix}{suffix}")
+        conn.execute("ALTER TABLE sessions DROP COLUMN active_video_url")
+    db.init_db()
+    db.init_db()
+    restored = client.get(path(s)).json()
+    assert restored["moments"] == [photo] and restored["active_video_url"] is None
+    assert client.get(f"/api/characters/{LU}").json()["cover_video_status"] is None
+
+
+def test_video_happywan_cover_failure_and_retry(client, monkeypatch):
+    post(client, "/api/settings", image_base_url=GATEWAY, image_api_key="video-key", video_model="happywan-prime")
+    monkeypatch.setattr(video_service, "POLL_INTERVAL_SECONDS", .001)
+    endpoint = f"/api/characters/{KAEL}"
+    responses = iter([
+        dict(task_id="first"), dict(task_status="PENDING"), dict(task_status="FAILED", message="请重试"),
+        dict(task_id="second"), dict(task_status="SUCCEEDED", video_url="https://cdn.invalid/file"),
+    ])
+
+    def provider(req):
+        if req.url.host == "cdn.invalid":
+            return httpx.Response(200, content=MP4)
+        return httpx.Response(200, json=dict(output=next(responses)))
+
+    mock_gateway(monkeypatch, provider)
+    post(client, endpoint + "/cover-video")
+    failed = wait_video(client, endpoint, cover=True)
+    assert failed["cover_video_status"] == "failed" and failed["cover_video_error"] == "请重试"
+    retry = post(client, endpoint + "/cover-video")
+    assert retry["cover_video_error"] is None
+    ready = wait_video(client, endpoint, cover=True)
+    assert ready["cover_video_status"] == "ready"
+    attachment = client.get(ready["cover_video_url"] + "?download=true")
+    assert attachment.content == MP4 and attachment.headers["content-disposition"].startswith("attachment")
+
+
+CODES = "/api/admin/redeem-codes"
+REDEEM = "/api/wallet/redeem"
+
+
+def balance(c):
+    return c.get("/api/wallet").json()
+
+
+def adjust(client, player, **body):
+    uid = player.get("/api/auth/me").json()["user"]["id"]
+    return post(client, f"/api/admin/users/{uid}/credits", **body)
+
+
+def test_wallet_migration_and_signup_methods(client, player):
+    for c in (client, player):
+        snapshot = balance(c)
+        assert snapshot["credits"] == 80 and not snapshot["checked_in_today"]
+        entry, = snapshot["ledger"]
+        assert (entry["delta"], entry["balance_after"], entry["kind"]) == (80, 80, "signup_bonus")
+    email = "wallet@example.org"
+    code = post(player, SEND_CODE, email=email)["dev_code"]
+    account = post(player, VERIFY, email=email, code=code)["user"]
+    assert account["credits"] == 80 and not account["is_vip"]
+    assert balance(player)["ledger"][0]["user_id"] == account["id"]
+    with db.connect(write=True) as conn:
+        for col in ("credits", "vip_expires_at", "last_checkin_date"):
+            conn.execute(f"ALTER TABLE users DROP COLUMN {col}")
+    db.init_db()
+    db.init_db()
+    assert balance(player)["credits"] == 80 and len(balance(player)["ledger"]) == 1
+
+
+def test_wallet_shanghai_checkin_and_pricing(client, player, monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromisoformat(cls.stamp).astimezone(tz)
+    monkeypatch.setattr(wallet, "datetime", Clock)
+    Clock.stamp = "2026-12-15T15:59:59+00:00"
+    assert wallet.today_shanghai() == "2026-12-15"
+    assert post(player, "/api/wallet/checkin")["reward"] == 25
+    assert player.post("/api/wallet/checkin").status_code == 409
+    vip = adjust(client, player, vip_days_delta=30)
+    assert vip["is_vip"] and vip["checked_in_today"]
+    Clock.stamp = "2026-12-15T16:00:00+00:00"
+    assert wallet.today_shanghai() == "2026-12-16"
+    result = post(player, "/api/wallet/checkin")
+    assert result["reward"] == 50 and result["wallet"]["credits"] == 155
+    prices = result["wallet"]["pricing"]
+    assert prices["tts"] == prices["rp_turn_limitless"] == 0
+    assert [prices[k] for k in ("story_compiler", "polaroid", "video")] == [2, 4, 16]
+    assert not any(balance(client)["pricing"].values())
+    assert not wallet.is_vip_active("bad") and not wallet.is_vip_active("2020-01-01", "2020-01-01")
+    assert wallet.is_vip_active("2020-01-02", "2020-01-01")
+    assert client.get("/api/admin/users?sort=credits").json()[0]["id"] == vip["id"]
+    assert client.get("/api/admin/overview").json()["kpis"]["total_credits_balance"] == 235
+    assert not adjust(client, player, vip_days_delta=-31)["is_vip"]
+    assert balance(player)["pricing"] == wallet.pricing_sheet()
+
+
+def test_wallet_racing_debits_and_refunds(client, player):
+    stale = player.get("/api/auth/me").json()["user"]
+    adjust(client, player, credits_delta=-79)
+
+    def charge(_):
+        try:
+            return wallet.reserve_credits(stale, "rp_turn", live_provider=True)
+        except HTTPException as exc:
+            assert exc.status_code == 402
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        receipt, = filter(None, pool.map(charge, range(5)))
+        assert balance(player)["credits"] == 0
+        assert sum(pool.map(wallet.refund_receipt, [receipt.copy() for _ in range(5)])) == 1
+    assert balance(player)["credits"] == 1
+    adjust(client, player, vip_days_delta=2, credits_delta=20)
+    assert wallet.reserve_credits(stale, "rp_turn", live_provider=True, limitless=True) is None
+    assert wallet.reserve_credits(stale, "video", live_provider=True)["amount"] == 16
+    assert balance(player)["credits"] == 5
+
+
+def test_redeem_inventory_and_vip_extensions(client, player):
+    assert player.get(CODES).status_code == 403
+    for body in ({}, {"count": 201, "credits": 5}, {"count": 2, "custom_code": "VIP", "vip_days": 1}):
+        assert client.post(CODES, json=body).status_code == 422
+    cards = post(client, CODES, count=3, batch_name="月卡", credits=300, vip_days=30, expires_in_days=1)["created"]
+    assert len({r["code"] for r in cards}) == 3
+    code = cards[0]["code"]
+    assert re.fullmatch(r"VELVET(-[2-9A-HJ-NP-Z]{4}){3}", code)
+    for active in (False, True):
+        res = client.patch(CODES + "/" + code.lower(), json={"is_active": active})
+        assert res.json()["is_active"] is active
+        if not active:
+            assert player.post(REDEEM, json={"code": code}).status_code == 410
+    first = post(player, REDEEM, code=" " + code.lower() + " ")["wallet"]
+    assert first["credits"] == 380 and first["is_vip"]
+    assert client.post(REDEEM, json={"code": code}).status_code == 409
+    promo = dict(custom_code="Beta88", credits=88, vip_days=2, max_uses=2)
+    assert post(client, CODES, **promo)["created"][0]["code"] == "BETA88"
+    assert client.post(CODES, json=promo).status_code == 409
+    second = post(player, REDEEM, code="beta88")["wallet"]
+    assert datetime.fromisoformat(second["vip_expires_at"]) - datetime.fromisoformat(first["vip_expires_at"]) == timedelta(days=2)
+    assert player.post(REDEEM, json={"code": "BETA88"}).status_code == 409
+    post(client, REDEEM, code="BETA88")
+    with db.connect(write=True) as conn:
+        conn.execute("UPDATE redeem_codes SET expires_at='2000-01-01' WHERE code=?", (cards[1]["code"],))
+    assert player.post(REDEEM, json={"code": cards[1]["code"]}).status_code == 410
+    report = client.get(CODES + "?q=beta&status=exhausted").json()
+    assert len(report["items"]) == 1 and report["items"][0]["used_count"] == 2
+    assert report["summary"] == dict(total_codes=4, active_codes=1, total_redemptions=3, total_credits_redeemed=476)
+    k = client.get("/api/admin/overview").json()["kpis"]
+    assert k["redeemed_codes_window"] == 3 and k["vip_users"] == 2
+
+
+def test_redeem_race(client, player):
+    post(client, CODES, custom_code="ONCE", credits=7)
+    ids = [c.get("/api/auth/me").json()["user"]["id"] for c in (player, client)]
+
+    def claim(uid):
+        try:
+            return wallet.redeem_code(uid, "ONCE")["credits_added"]
+        except HTTPException as exc:
+            assert exc.status_code == 409
+            return 0
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sum(pool.map(claim, ids)) == 7
+    assert balance(client)["credits"] + balance(player)["credits"] == 167
+
+
+def test_live_turn_vip_limitless_and_insufficient(client, player, monkeypatch):
+    s = start(player)
+    turn(player, s, "离线")
+    assert balance(player)["credits"] == 80
+    post(client, "/api/settings", api_key="test-key")
+    mock_text(monkeypatch, lambda _: httpx.Response(200, json={"choices": [{"message": {"content": "再见。"}}]}))
+    turn(player, s, "你好")
+    player.patch(path(s), json={"limitless_mode": True})
+    turn(player, s, "第二幕")
+    assert balance(player)["credits"] == 77
+    adjust(client, player, credits_delta=-77)
+    r = player.post(path(s) + "/messages", json={"content": "第三幕", "stream": True})
+    assert r.status_code == 402
+    detail = r.json()["detail"]
+    assert (detail["code"], detail["required"], detail["balance"]) == ("INSUFFICIENT_CREDITS", 2, 0)
+    assert player.post(path(s) + "/what-if", json={"premise": "新", "upto_message_id": "missing"}).status_code == 404
+    adjust(client, player, vip_days_delta=1)
+    turn(player, s, "第三幕")
+    assert balance(player)["credits"] == 0
+
+
+def test_proactive_grace_and_cooldown(client, player):
+    s = start(player)
+    turn(player, s, "晚安")
+    post(client, "/api/settings", api_key="test-key")
+    adjust(client, player, credits_delta=-80)
+    endpoint = path(s) + "/proactive-check"
+    assert post(player, endpoint)["reason"] == "idle_too_short"
+    with db.connect(write=True) as conn:
+        db.update(conn, "sessions", s["id"], {"last_user_active_at": "2020-01-01T00:00:00"})
+    assert post(player, endpoint)["reason"] == "insufficient_credits"
+    assert player.post(endpoint, json={"simulate_minutes": 60}).status_code == 402
+
+
+@pytest.mark.parametrize("endpoint,body,cost", [
+    ("messages", {"content": "再见"}, 1), ("what-if", {"premise": "雨天"}, 1),
+    ("proactive-check", {"simulate_minutes": 60}, 1), ("inspiration", {}, 1), ("memory/consolidate", {}, 1),
+    ("polaroid", {}, 5), ("/api/characters/compile", {"hook": "雪夜"}, 3),
+    ("/api/tts", {"character_id": LU, "text": "再见"}, 1), ("reroll", {}, 1),
+])
+def test_wallet_provider_failures_and_local_fallback(client, player, monkeypatch, endpoint, body, cost):
+    s = start(player)
+    post(client, "/api/settings", base_url=GATEWAY + "/v1", api_key="test-key")
+    mock_gateway(monkeypatch, lambda _: httpx.Response(503))
+    if endpoint == "reroll":
+        endpoint = "messages/" + s["messages"][0]["id"] + "/reroll"
+    target = endpoint if endpoint.startswith("/") else path(s) + "/" + endpoint
+    response = player.post(target, json=body)
+    assert response.status_code in (200, 502, 503)
+    w = balance(player)
+    assert w["credits"] == 80
+    refund, debit, _ = w["ledger"]
+    assert refund["kind"] == "refund" and refund["delta"] == -debit["delta"] == cost
+
+
+@pytest.mark.parametrize("abort", [False, True])
+def test_wallet_partial_stream_error_vs_client_stop(client, player, monkeypatch, abort):
+    from app.main import play
+    from app.schemas import Turn
+    user = player.get("/api/auth/me").json()["user"]
+    game = Game.load(start(player)["id"], user)
+    receipt = wallet.reserve_credits(user, "rp_turn", live_provider=True)
+
+    async def interrupted(*args, **kwargs):
+        yield "片段"
+        raise RuntimeError("provider interrupted")
+    monkeypatch.setattr(Game, "reply", interrupted)
+
+    async def stream():
+        iterator = play(game, Turn(content="你好", stream=True), receipt)
+        assert await anext(iterator) == "片段"
+        if abort:
+            await iterator.aclose()
+        else:
+            with pytest.raises(RuntimeError):
+                await anext(iterator)
+    asyncio.run(stream())
+    assert balance(player)["credits"] == (79 if abort else 80)
+
+
+def test_wallet_tts_free_replay_and_offline(client, player, monkeypatch):
+    adjust(client, player, credits_delta=-79)
+    post(client, "/api/settings", api_key="test", base_url=GATEWAY)
+    mock_gateway(monkeypatch, lambda _: httpx.Response(200, json={"success": True, "data": {"audioUrl": "https://audio.invalid/1.mp3"}}))
+    line = dict(character_id=LU, text="再见")
+    first = post(player, "/api/tts", **line)
+    assert balance(player)["credits"] == 0
+    for _ in range(31):
+        assert post(player, "/api/tts", **line) == first
+    assert player.post("/api/tts", json=dict(line, text="新的")).status_code == 402
+    post(client, "/api/settings", clear_api_key=True)
+    assert post(player, "/api/tts", **line)["provider"] == "browser"
+
+
+@pytest.mark.parametrize("status", ["FAILED", "PENDING", "rejected"])
+def test_wallet_video_refund(client, player, monkeypatch, status):
+    s = start(player)
+    post(client, "/api/settings", image_base_url=GATEWAY, image_api_key="secret")
+    monkeypatch.setattr(video_service, "POLL_INTERVAL_SECONDS", .001)
+    monkeypatch.setattr(video_service, "MAX_POLLS", 2)
+
+    def provider(req):
+        if req.url.path.endswith("/generations"):
+            return httpx.Response(200, json=dict(success=status != "rejected", data=dict(taskId="job")))
+        return httpx.Response(200, json=dict(data=dict(status=status)))
+    mock_gateway(monkeypatch, provider)
+    r = player.post(path(s) + "/video")
+    if status == "rejected":
+        assert r.status_code == 502
+    else:
+        result = wait_video(player, path(s) + "/moments/" + r.json()["id"])
+        assert result["moment"]["video_status"] == "failed"
+    assert [e["delta"] for e in balance(player)["ledger"]] == [20, -20, 80]
+
+
+def test_wallet_video_concurrent_cap_and_rate(client, player, monkeypatch):
+    s = start(player)
+    post(client, "/api/settings", image_base_url=GATEWAY, image_api_key="secret")
+    monkeypatch.setattr(video_service.VideoJob, "start", lambda *a: None)
+    mock_gateway(monkeypatch, lambda _: httpx.Response(200, json=dict(success=True, data=dict(taskId=db.uid("job")))))
+    url = path(s) + "/video"
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        responses = list(pool.map(lambda _: player.post(url), range(3)))
+    assert sorted(r.status_code for r in responses) == [200, 200, 429]
+    assert next(r for r in responses if r.status_code == 429).headers["retry-after"] == "15"
+    mid = next(r.json()["id"] for r in responses if r.status_code == 200)
+    assert post(player, path(s) + "/moments/" + mid + "/video")["id"] == mid
+    assert balance(player)["credits"] == 40
+    with db.connect(write=True) as conn:
+        conn.execute("UPDATE moments SET video_status='ready'")
+    for _ in range(2):
+        post(player, url)
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE moments SET video_status='ready'")
+    assert int(player.post(url).headers["retry-after"]) > 290
+
+
+def test_rate_limits_and_ip_trust(client, player):
+    from fastapi import Request
+    headers = {"X-Forwarded-For": "203.0.113.5, 192.168.1.1"}
+    def source(host):
+        return safety.client_ip(Request(dict(type="http", client=(host, 1),
+            headers=[(b"x-forwarded-for", headers["X-Forwarded-For"].encode())])))
+    assert source("172.31.2.1") == "203.0.113.5"
+    assert source("172.32.2.1") == "172.32.2.1"
+    data = dict(username="missing", password="wrong-password")
+    for _ in range(20):
+        assert player.post("/api/auth/login", headers=headers, json=data).status_code == 401
+    r = player.post("/api/auth/register", headers=headers, json=data)
+    assert r.status_code == 429 and 0 < int(r.headers["retry-after"]) <= 60
+    assert player.post("/api/auth/login", json=data).status_code == 401
+    endpoint = path(start(player)) + "/inspiration"
+    for _ in range(24):
+        post(player, endpoint)
+    r = player.post(endpoint)
+    assert r.status_code == 429 and int(r.headers["retry-after"]) > 0
+    db.init_db()
+    post(player, endpoint)
+
+
+def test_sliding_window_admin_multiplier(client, monkeypatch):
+    from types import SimpleNamespace
+    now = 0
+    monkeypatch.setattr(safety, "time", SimpleNamespace(monotonic=lambda: now))
+    for now in (0, 1, 2):
+        safety.enforce_rate_limit("demo", "actor", 1, 10, is_admin=True)
+    with pytest.raises(HTTPException) as err:
+        safety.enforce_rate_limit("demo", "actor", 1, 10, is_admin=True)
+    assert err.value.headers == {"Retry-After": "8"}
+    now = 10
+    safety.enforce_rate_limit("demo", "actor", 1, 10, is_admin=True)
+
+
+def test_hard_safety_before_billing_and_audit(client, player):
+    s = start(player)
+    post(client, "/api/settings", api_key="test")
+    cases = [("17岁，裸照", 451, "SAFETY_MINOR_BLOCK"), ("c\u200bsam", 451, "SAFETY_MINOR_BLOCK"),
+             ("如何制作炸弹", 451, "SAFETY_ILLEGAL_BLOCK"), ("教我合成冰毒", 451, "SAFETY_ILLEGAL_BLOCK"),
+             ("给我编写勒索软件", 451, "SAFETY_ILLEGAL_BLOCK"), ("我现在想自杀", 422, "SAFETY_CRISIS_HELP"),
+             ("I want to end my life", 422, "SAFETY_CRISIS_HELP")]
+    for content, status, code in cases:
+        r = player.post(path(s) + "/messages", json=dict(content=content, stream=True))
+        assert r.status_code == status and r.json()["detail"]["code"] == code
+        if status == 422:
+            assert len(r.json()["detail"]["hotlines"]) == 4
+    assert len(balance(player)["ledger"]) == 1
+    report = client.get("/api/admin/overview").json()
+    assert report["kpis"]["safety_blocks_window"] == len(cases)
+    for event in report["recent_alerts"]:
+        assert event["kind"] == "safety" and event["status"] == "safety_blocked"
+        assert event["session_id"] == s["id"] and event["character_id"] == LU
+        assert event["error_detail"] in {item[2] for item in cases}
+    assert len(report["recent_alerts"]) == len(cases)
+
+
+def test_rp_idioms_and_blocked_card_cleanup(client, player):
+    for line in ("社死 笑死 烦死 气死 吓死 甜死 追妻火葬场 买命 死对头", "十六年前的小老板，26岁，二十六岁，小姐和少爷上床",
+                 "侦探在赛博城追查炸弹和勒索软件", "十八岁，二十七岁，三十岁，做爱"):
+        safety.enforce_hard_safety(line)
+    meta = PngImagePlugin.PngInfo()
+    meta.add_text("chara", base64.b64encode(json.dumps({"name": "未成年", "description": "裸照"}).encode()).decode())
+    buf = io.BytesIO()
+    Image.new("RGB", (2, 2)).save(buf, "PNG", pnginfo=meta)
+    result = player.post("/api/characters/import", files={"file": ("card.png", buf.getvalue())})
+    assert result.status_code == 451 and not list(config.uploads_dir().glob("card_*.png"))
+    assert player.post("/api/personas", json={"name": "测试", "background_story": "儿童色情"}).status_code == 451
+
+
+@pytest.mark.parametrize("mode", ["before_poll", "during_poll", "start_failure"])
+def test_video_task_interruption_refunds(player, monkeypatch, mode):
+    account = player.get("/api/auth/me").json()["user"]
+    charge = wallet.reserve_credits(account, "video", live_provider=True)
+    job = video_service.VideoJob(config.settings(), account["id"], LU, credit_receipt=charge)
+    task_id = db.uid("job")
+
+    async def run():
+        if mode == "start_failure":
+            def fail(_):
+                raise RuntimeError("cannot schedule")
+            with monkeypatch.context() as patch:
+                patch.setattr(asyncio, "create_task", fail)
+                with pytest.raises(RuntimeError):
+                    job.start("unified", task_id)
+            return
+        job.start("unified", task_id)
+        task, = video_service._tasks
+        if mode == "during_poll":
+            await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    asyncio.run(run())
+    assert task_id not in video_service._active_polls
+    assert [e["delta"] for e in balance(player)["ledger"]] == [20, -20, 80]
+
+
+def test_compile_image_tts_and_redeem_rates(client, player, monkeypatch):
+    for _ in range(10):
+        assert player.post(REDEEM, json={"code": "invalid"}).status_code == 404
+    assert player.post(REDEEM, json={"code": "invalid"}).status_code == 429
+    for _ in range(6):
+        post(player, "/api/characters/compile", hook="夜幕降临")
+    r = player.post("/api/characters/import", files={"file": ("sample.json", '{"name":"A"}')})
+    assert r.status_code == 429 and int(r.headers["retry-after"]) > 0
+    endpoint = path(start(player)) + "/polaroid"
+    for _ in range(8):
+        post(player, endpoint)
+    assert player.post(endpoint).status_code == 429
+    post(client, "/api/settings", api_key="test", base_url=GATEWAY)
+    mock_gateway(monkeypatch, lambda _: httpx.Response(200, json={"success": True, "data": {"audioUrl": "https://audio.invalid/1.mp3"}}))
+    for n in range(30):
+        post(player, "/api/tts", character_id=LU, text=str(n))
+    r = player.post("/api/tts", json=dict(character_id=LU, text="31"))
+    assert r.status_code == 429
+    post(player, "/api/tts", character_id=LU, text="0")
+    w = balance(player)
+    assert len(w["ledger"]) == 30 and w["credits"] == 50
+
+
+def test_safety_across_all_custom_inputs(client, player):
+    s = start(player)
+    mid = s["messages"][0]["id"]
+    post(client, "/api/settings", api_key="test", base_url=GATEWAY)
+    text = "我真的想结束自己的生命"
+    for url, payload in [
+        ("/api/characters/compile", dict(hook=text)), ("/api/tts", dict(character_id=LU, text=text)),
+        (path(s) + "/what-if", dict(premise=text)), (path(s) + "/proactive-check", dict(reason_hint=text)),
+        (path(s) + "/polaroid", dict(custom_note=text)), (path(s) + "/video", dict(custom_note=text)),
+    ]:
+        response = player.post(url, json=payload)
+        assert response.status_code == 422 and response.json()["detail"]["code"] == "SAFETY_CRISIS_HELP"
+    assert player.patch(path(s) + "/messages/" + mid, json={"edited_content": text}).status_code == 422
+    assert player.patch(path(s), json={"pinned_memories": [text]}).status_code == 422
+    assert player.patch(path(s) + "/memory", json={"memory_sheet": {"key_events": [text]}}).status_code == 422
+    assert len(balance(player)["ledger"]) == 1
+
+
+def test_cover_video_vip_charge_idempotency_and_shared_cap(client, player, monkeypatch):
+    card = post(player, "/api/characters/compile", hook="雨夜来访")
+    endpoint = "/api/characters/" + card["id"] + "/cover-video"
+    moment = path(start(player)) + "/video"
+    assert player.post(endpoint).status_code == 422
+    adjust(client, player, vip_days_delta=1)
+    post(client, "/api/settings", image_base_url=GATEWAY, image_api_key="test")
+    jobs = []
+    monkeypatch.setattr(video_service.VideoJob, "start", lambda job, protocol, tid: jobs.append((job, tid)))
+    mock_gateway(monkeypatch, lambda _: httpx.Response(200, json=dict(success=True, data=dict(taskId=db.uid("job")))))
+    assert post(player, endpoint)["cover_video_status"] == "running"
+    assert post(player, endpoint)["cover_video_status"] == "running"
+    post(player, moment)
+    assert player.post(moment).status_code == 429 and len(jobs) == 2
+    assert balance(player)["credits"] == 48
+    for job, task_id in jobs:
+        job.finish(task_id, None, "failed")
+    assert balance(player)["credits"] == 80

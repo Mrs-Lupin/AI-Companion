@@ -1,6 +1,8 @@
 import { useState } from "react";
 import {
   Battery,
+  Download,
+  Film,
   Sparkles,
   Trash2,
   Clock,
@@ -54,17 +56,60 @@ export function PhoneView({ phone: p }: { phone: Phone }) {
     </div>
   );
 }
-export function Photo({ moment: m }: { moment: Moment }) {
-  // The offline illustration already has paper, a date and a handwritten inscription.
-  const printed = m.image_url.startsWith("data:image/svg+xml;base64,");
+function PhotoFrame({ moment: m, thumbnail = false }: { moment: Moment; thumbnail?: boolean }) {
+  const video = safeImage(m.video_url || "");
+  const image = safeImage(m.image_url);
+  const printed = !video && m.image_url.startsWith("data:image/svg+xml;base64,");
   return (
     <figure className={"photo " + (printed ? "printed" : "")}>
-      <Picture src={safeImage(m.image_url) || ""} alt={m.polaroid_note} />
+      {video ? (
+        <video src={video} poster={image} controls={!thumbnail} muted loop autoPlay={!thumbnail} playsInline
+          preload={thumbnail ? "none" : "metadata"} className="w-full max-h-[56dvh] rounded object-contain bg-black"
+          onMouseEnter={(e) => { if (thumbnail) void e.currentTarget.play().catch(() => {}); }}
+          onMouseLeave={(e) => { if (thumbnail) e.currentTarget.pause(); }} />
+      ) : <Picture src={image || ""} alt={m.polaroid_note} />}
       <figcaption className={printed ? "sr-only" : ""}>
         <small>{m.location_stamp}</small>
         <p>{m.polaroid_note}</p>
       </figcaption>
     </figure>
+  );
+}
+export function Photo({ moment, busy, animate, activate }: {
+  moment: Moment;
+  busy: boolean;
+  animate: () => void;
+  activate: (url: string) => void;
+}) {
+  const video = safeImage(moment.video_url || "");
+  return (
+    <div className="stack">
+      <PhotoFrame moment={moment} />
+      {moment.video_status === "running" ? (
+        <div role="status" className="rounded-xl bg-violet-400/10 p-3 text-center text-sm text-violet-200">
+          <p className="motion-safe:animate-pulse">✦ 正在冲印动态影像…</p>
+          <small>正在渲染 5 秒动态影像，约需 1～2 分钟。可关闭窗口继续聊天。</small>
+        </div>
+      ) : video && moment.video_url ? (
+        <div className="flex flex-wrap justify-center gap-2">
+          <button className="primary" disabled={busy} onClick={() => activate(moment.video_url!)}>
+            <Film />设为剧场动态背景
+          </button>
+          <a className="secondary inline-flex items-center gap-2" download href={video + "?download=true"}>
+            <Download size={16} />下载 MP4
+          </a>
+        </div>
+      ) : (
+        <>
+          {moment.video_status === "failed" && (
+            <p role="alert" className="text-sm text-rose-200">{moment.video_error || "动态影像生成失败"}，可重新尝试。</p>
+          )}
+          <button className="primary" disabled={busy} onClick={animate}>
+            <Film />✦ 让照片动起来 (5s 动态影像)
+          </button>
+        </>
+      )}
+    </div>
   );
 }
 function Journal({ s }: { s: Session }) {
@@ -113,7 +158,13 @@ export function Notebook({
           <div className="gallery">
             {[...s.moments].reverse().map((m) => (
               <button key={m.id} onClick={() => select(m)}>
-                <Photo moment={m} />
+                <PhotoFrame moment={m} thumbnail />
+                {m.video_status && (
+                  <span className="inline-flex items-center gap-1 text-xs text-violet-200">
+                    <Film size={14} />
+                    {m.video_status === "running" ? "正在冲印动态影像…" : m.video_url ? "动态影像 · 5s" : "生成失败，点击重试"}
+                  </span>
+                )}
               </button>
             ))}
           </div>

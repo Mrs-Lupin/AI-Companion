@@ -133,7 +133,7 @@ async def compile_story(config, hook, name=None, category=None):
             locks[key] = dict(c["stage_secrets"][key], behavior_lock=string(row["lock"]), hidden_secret=string(row["secret"]))
         generated = custom_character(c["id"], name or values["name"], category or values["category"], hook)
         values.update(name=name or values["name"], category=category or values["category"])
-        generated.update(values, phone_templates=phones, stage_secrets=locks)
+        generated.update(values, _compiled_live=True, phone_templates=phones, stage_secrets=locks)
         return generated, entries
     except (KeyError, TypeError, ValueError):
         return fallback

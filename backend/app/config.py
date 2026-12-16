@@ -8,7 +8,6 @@ from threading import Lock
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data"
-SETTINGS_PATH = DATA / "runtime_settings.json"
 _lock = Lock()
 
 
@@ -25,6 +24,9 @@ def _env():
 
 def db_path():
     return Path(_env().get("TIPSY_DB_PATH") or DATA / "tipsy_rp.db").expanduser()
+
+
+SETTINGS_PATH = db_path().parent / "runtime_settings.json"
 
 
 def uploads_dir() -> Path:
@@ -45,9 +47,26 @@ class Settings:
     image_base_url: str = "https://api.together.xyz/v1"
     image_model: str = "black-forest-labs/FLUX.1-schnell"
 
+    video_model: str = "doubao-seedance-2-5"
+    video_audio: bool = True
+
+    smtp_host: str = ""
+    smtp_port: int = 465
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+
+    @property
+    def smtp_configured(self):
+        return bool(self.smtp_host and self.smtp_user and self.smtp_password)
+
     def public(self, *, is_admin: bool = True):
         result = asdict(self)
-        for key in ("api_key", "limitless_api_key", "image_api_key"):
+        result["smtp_configured"] = self.smtp_configured
+        if not is_admin:
+            for field in ("smtp_host", "smtp_user", "smtp_from"):
+                result[field] = ""
+        for key in ("api_key", "limitless_api_key", "image_api_key", "smtp_password"):
             value = result.pop(key)
             result["has_" + key] = bool(value)
             result["masked_" + key] = ("****" + (value[-4:] if len(value) > 8 else "")) if is_admin and value else ""
@@ -66,7 +85,11 @@ def settings():
     for name, default in values.items():
         key = name.upper()
         values[name] = env.get("TIPSY_" + key) or env.get(key) or env.get("OPENAI_" + key) or default
-    return Settings(**{**values, **_runtime()})
+    values.update(_runtime())
+    values["smtp_port"] = int(values["smtp_port"])
+    if isinstance(values["video_audio"], str):
+        values["video_audio"] = values["video_audio"].strip().lower() in {"true", "1", "yes", "on"}
+    return Settings(**values)
 
 
 def scoped_credentials(current, changes, *, testing=False):
@@ -84,6 +107,10 @@ def scoped_credentials(current, changes, *, testing=False):
             primary = changes.get("base_url", current.base_url)
             if (url in changes and not testing) or primary.rstrip("/") != current.base_url.rstrip("/"):
                 changes.setdefault(key, "")
+    if changes.get("smtp_password", "").startswith("****"):
+        changes.pop("smtp_password")
+    if changes.get("smtp_host", current.smtp_host) != current.smtp_host:
+        changes.setdefault("smtp_password", "")
     return changes
 
 

@@ -1,6 +1,8 @@
 import { useState, useEffect, useRef, useLayoutEffect } from "react";
 import {
   AudioLines,
+  GitBranch,
+  Undo2,
   Square,
   ChevronLeft,
   ChevronRight,
@@ -142,8 +144,14 @@ export type Edit = (
   mid: string,
   data?: { active_index: number } | { edited_content: string },
 ) => Promise<boolean>;
-type Actions = { busy: boolean; edit: Edit; pin: (text: string) => void };
-function Assistant({ m, voice, busy, edit, pin }: { m: Message; voice: Voice } & Actions) {
+type Actions = {
+  busy: boolean;
+  edit: Edit;
+  pin: (text: string) => void;
+  branch: (mid: string) => void;
+  rewind: (mid: string) => void;
+};
+function Assistant({ m, voice, busy, edit, pin, branch, rewind }: { m: Message; voice: Voice } & Actions) {
   const [draft, setDraft] = useState<string>();
   const index = m.active_index;
   if (draft !== undefined)
@@ -209,6 +217,14 @@ function Assistant({ m, voice, busy, edit, pin }: { m: Message; voice: Voice } &
           <Pin />
           置顶
         </button>
+        <button title="从此处分支" disabled={busy} onClick={() => branch(m.id)}>
+          <GitBranch /> 分支
+        </button>
+        {m.seq > 1 && (
+          <button title="回退此轮" disabled={busy} onClick={() => rewind(m.id)}>
+            <Undo2 /> 回退
+          </button>
+        )}
       </div>
     </article>
   );
@@ -217,8 +233,9 @@ export function Story({
   session: s,
   pending,
   partial,
+  statusLabel,
   ...actions
-}: { session: Session; pending: string; partial: string } & Actions) {
+}: { session: Session; pending: string; partial: string; statusLabel: string } & Actions) {
   const voice = useVoice(s.character_id);
   const area = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
@@ -238,7 +255,7 @@ export function Story({
     const el = area.current!;
     if (!pending && last.seq === 1) return;
     if (follow.current) el.scrollTop = el.scrollHeight;
-  }, [partial, pending, last.id, last.seq]);
+  }, [partial, pending, statusLabel, last.id, last.seq]);
   useLayoutEffect(() => {
     if (pending) {
       follow.current = true;
@@ -270,9 +287,9 @@ export function Story({
           <>
             <p className="mine">{pending}</p>
             <Prose content={partial} prefix="pending" voice={voice} />
-            <p className="progress">
+            <p className="progress" role="status">
               <Loading />
-              正在演绎
+              {statusLabel || "正在演绎"}
             </p>
           </>
         )}

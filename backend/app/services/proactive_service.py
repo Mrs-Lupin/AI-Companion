@@ -2,13 +2,14 @@
 from datetime import datetime, timezone
 
 from .. import db
-from ..core.llm_router import LLMRouter
+from ..core.llm_router import LLMRouter, _pronoun
 from ..core.prompt_engine import build_prompt
 from . import state_machine as state
 
 MIN_IDLE_MINUTES = 30
 MAX_UNANSWERED_PROACTIVE = 2
 MOODS = ("冷着脸看时间，指尖微躁", "频频看手机，心神不宁", "压不住牵挂，主动寻来")
+PEI_MOODS = ("侧耳听更，指尖微躁", "频频望向门外，心神不宁", "压不住牵挂，主动寻来")
 BEATS = {
     "char_luchenzhou": ("陆沉舟把早已凉透的茶推开。屏幕亮了又暗，他终于摘下腕表，搁在桌边。",
                       "有空回个字。车还在楼下。", "司机我让他先回了。你要走的话，我送你。"),
@@ -16,6 +17,12 @@ BEATS = {
                    "这段时间，算我欠你。还愿意接着说吗？", "刚才那句不记进笔录。只当是我想知道你还好吗。"),
     "char_kael": ("凯尔把糖纸叠成一只小船，推到空着的杯子旁。通讯器亮起，指尖的糖渍在屏上留了一道痕。",
                   "小老板，计时器我可停了。赏个回音？", "再不出声，我可要拿那颗糖抵等你的工钱了。"),
+    "char_shenqichi": ("沈栖迟又给那只停摆的怀表上了半圈弦。表没走，她也没走。",
+                       "交割时间过了。给你破个例，再等一会儿。", "不收滞纳金。只想知道，你那边雨停了吗？"),
+    "char_peijinxue": ("裴烬雪拂去袖上的雪，屈指叩了两短一长。迟迟等不到第四声。",
+                       "听见了便应一声。点个头也成。", "再不应我，我可要唤你的小字了。"),
+    "char_eve": ("伊芙看着那条安静的波形，指尖悄悄按停了计费器。",
+                 "喂，亲爱的，听得到就赏我一个心跳？", "好吧，我认输。免费续杯，换你说句话。"),
 }
 
 
@@ -35,10 +42,13 @@ async def proactive_variant(game, delta, label, reason_hint=None, angle=0):
         f"{c['name']}把写到一半的话删掉。隔了一会儿，屏幕上又跳出一行短短的字。",
         "刚才那句话，你还想听完吗？", "我还在。等你想说的时候再说，好吗？"))
     followup = ((s.get("proactive_count_since_reply") or 0) + angle) % 2
-    if followup:
+    if followup and c["id"] == "char_peijinxue":
+        action = "裴烬雪将催问的纸条折了又展，终究还是亲自开了口。"
+    elif followup:
         action = f"{c['name']}盯着上一条消息，又把手指从撤回键上挪开。"
     offline = f'*{label}，{s["current_location"]}。{action}*\n\n"{second if followup else first}"'
-    choices = ["告诉他刚才为什么没回话", "问他是不是一直在等我", "轻声说「我在，你接着说」"]
+    who = _pronoun(c)
+    choices = [f"告诉{who}刚才为什么没回话", f"问{who}是不是一直在等我", "轻声说「我在，你接着说」"]
     prompt = build_prompt(c, game.persona, s, game.history, [], game.entries, angle)
     hint = f"（情境素材：{reason_hint}）" if reason_hint else ""
     prompt.append(dict(role="user", content=(
@@ -72,10 +82,11 @@ async def check_and_generate_proactive(game, simulate_minutes: int = 0, reason_h
         return skip("idle_too_short")
     label = elapsed_label(minutes)
     tension = s["tension"]
+    moods = PEI_MOODS if game.character["id"] == "char_peijinxue" else MOODS
     delta = dict(turn_count=0, triggered_lore_ids=[], affection=0,
                  trust=-1 if minutes >= 180 and s["trust"] > 10 and s["affection"] < 40 else 0,
                  tension=min(100, tension + (3 if tension >= 45 else 2)) - tension,
-                 current_mood=MOODS[state.current_stage(s, game.entries)], proactive=True,
+                 current_mood=moods[state.current_stage(s, game.entries)], proactive=True,
                  elapsed_minutes=round(minutes))
     return dict(triggered=True, reason="ok", elapsed_label=label,
                 variant_data=await proactive_variant(game, delta, label, reason_hint))

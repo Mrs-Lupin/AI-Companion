@@ -1,5 +1,6 @@
 import {
   Heart,
+  Film,
   MapPin,
   Shirt,
   Smile,
@@ -18,7 +19,13 @@ export function Dossier({
   c,
   hide,
   inspect,
+  generateCover,
+  activateVideo,
+  busy,
 }: {
+  busy: boolean;
+  generateCover?: () => void;
+  activateVideo: (url: string) => void;
   s: Session;
   c: Profile;
   hide?: () => void;
@@ -31,7 +38,8 @@ export function Dossier({
   ] as const;
   return (
     <div className="dossier">
-      <Portrait character={c} className="cover" />
+      <Portrait character={s.active_video_url ? { ...c, cover_video_url: s.active_video_url } : c}
+        className="cover" animated />
       {hide && (
         <button className="hide" onClick={hide} title="隐藏档案 / 全屏场景">
           <PanelLeftClose />
@@ -43,6 +51,21 @@ export function Dossier({
           <h2 className="truncate">{c.name}</h2>
           <span className="stage-label">{s.stage_label}</span>
         </div>
+        {c.cover_video_url && s.active_video_url !== c.cover_video_url && (
+          <button className="mt-2 text-xs text-violet-200" disabled={busy}
+            onClick={() => activateVideo(c.cover_video_url!)}>
+            <Film size={14} />将动态封面设为剧场背景
+          </button>
+        )}
+        {generateCover && (
+          <div className="mt-2 text-xs text-violet-200">
+            <button disabled={busy || c.cover_video_status === "running"} onClick={generateCover}>
+              <Film size={14} />
+              {c.cover_video_status === "running" ? "动态封面渲染中…" : c.cover_video_url ? "重新生成动态封面" : "生成动态封面"}
+            </button>
+            {c.cover_video_error && <p role="alert">{c.cover_video_error}</p>}
+          </div>
+        )}
         <div className="pills">
           <span>
             <Smile />

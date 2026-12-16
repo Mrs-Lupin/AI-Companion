@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useState, useEffect, useRef } from "react";
 import { UploadCloud, WandSparkles, Settings2, Check, Cable, Unplug, ChevronDown } from "lucide-react";
 import { api, reason } from "@/lib/api";
-import type { Settings, SettingsPatch, SettingsTestResponse, User } from "@/lib/types";
+import type { Profile, Settings, SettingsPatch, SettingsTestResponse, User } from "@/lib/types";
+import { parseProse } from "./Story";
 import { Modal, savePortrait } from "./UI";
 
 export function AuthModal({
@@ -13,10 +14,46 @@ export function AuthModal({
   close: () => void;
   onAuthenticated: (user: User) => void | Promise<void>;
 }) {
-  const [mode, setMode] = useState<"login" | "register">(hasAnyUsers ? "login" : "register");
+  const [mode, setMode] = useState<"login" | "code" | "register">(hasAnyUsers ? "login" : "register");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const registering = mode === "register";
+  const byCode = mode === "code";
+  const [email, setEmail] = useState("");
+  const [code, setCode] = useState("");
+  const [notice, setNotice] = useState("");
+  const [remaining, setRemaining] = useState(0);
+  const address = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!remaining) return;
+    const timer = setTimeout(() => setRemaining(remaining - 1), 1000);
+    return () => clearTimeout(timer);
+  }, [remaining]);
+
+  async function sendCode() {
+    if (!address.current?.reportValidity() || busy || remaining) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    setCode("");
+    try {
+      const res = await api.sendEmailCode(email.trim());
+      setRemaining(60);
+      if (res.dev_code) {
+        setCode(res.dev_code);
+        setNotice("本地免发信预览验证码：" + res.dev_code);
+      } else {
+        setNotice(res.delivery === "smtp"
+          ? "验证码已发送，10 分钟内有效。请检查收件箱和垃圾邮件。"
+          : "站点尚未配置邮件服务，请使用密码登录或联系管理员配置 SMTP。");
+      }
+    } catch (e) {
+      setError(reason(e));
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function submit(form: FormData) {
     if (busy) return;
@@ -27,9 +64,10 @@ export function AuthModal({
       password: String(form.get("password")),
     };
     try {
-      const res = registering
+      const res = byCode ? await api.verifyEmailCode(email.trim(), code) : registering
         ? await api.register({
             ...credentials,
+            email: email.trim() || undefined,
             display_name: String(form.get("display_name")).trim() || undefined,
           })
         : await api.login(credentials);
@@ -50,19 +88,19 @@ export function AuthModal({
         }}
       >
         <fieldset disabled={busy} className="stack min-w-0">
-          <div className="grid grid-cols-2 gap-1 rounded-xl bg-black/20 p-1">
-            {(["login", "register"] as const).map((tab) => (
+          <div className="grid grid-cols-3 gap-1 rounded-xl bg-black/20 p-1">
+            {(["login", "code", "register"] as const).map((tab) => (
               <button
                 key={tab}
                 type="button"
                 aria-pressed={tab === mode}
-                className="py-2 text-sm text-zinc-400 aria-pressed:bg-violet-500/25 aria-pressed:text-violet-100"
+                className="py-2 text-sm max-sm:text-xs text-zinc-400 aria-pressed:bg-violet-500/25 aria-pressed:text-violet-100"
                 onClick={() => {
                   setMode(tab);
                   setError("");
                 }}
               >
-                {tab === "login" ? "登录账号" : "注册新账号"}
+                {tab === "login" ? "密码登录" : tab === "code" ? "邮箱验证码" : "注册新账号"}
               </button>
             ))}
           </div>
@@ -71,17 +109,43 @@ export function AuthModal({
               当前尚未创建账号。首个注册账号将自动成为管理员，并接管本机已有对话与角色存档。
             </p>
           )}
-          <label>
-            用户名
-            <input
-              name="username"
-              required
-              minLength={3}
-              maxLength={32}
-              autoComplete="username"
-              placeholder="3–32 个字符，可用中文、字母、数字、点、下划线和短横线"
-            />
-          </label>
+          {!byCode && (
+            <label>
+              {registering ? "用户名" : "用户名或邮箱"}
+              <input name="username" required minLength={registering ? 3 : 1}
+                maxLength={registering ? 32 : 120} autoComplete="username"
+                placeholder={registering ? "3–32 个字符，可用中文、字母、数字、点、下划线和短横线" : "输入用户名或邮箱"} />
+            </label>
+          )}
+          {(registering || byCode) && (
+            <label>
+              {registering ? "绑定邮箱（选填）" : "邮箱"}
+              <input type="email" ref={address} value={email} required={byCode}
+                maxLength={120} autoComplete="email" placeholder="name@example.com"
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  setNotice("");
+                  setCode("");
+                }} />
+            </label>
+          )}
+          {byCode && (
+            <>
+              <div className="flex items-end gap-2">
+                <label className="min-w-0 flex-1">
+                  6 位验证码
+                  <input required inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}"
+                    value={code} maxLength={6} placeholder="000000" onChange={(e) => setCode(e.target.value)} />
+                </label>
+                <button className="secondary shrink-0" type="button" disabled={!!remaining || !email.trim()}
+                  onClick={sendCode}>
+                  {remaining ? remaining + " 秒后重发" : "获取验证码"}
+                </button>
+              </div>
+              {notice && <p role="status" className="rounded-xl bg-violet-500/15 px-3 py-2 text-sm text-violet-100">{notice}</p>}
+              <small>首次使用的邮箱将在验证后自动注册。</small>
+            </>
+          )}
           {registering && (
             <label>
               显示昵称
@@ -93,7 +157,7 @@ export function AuthModal({
               />
             </label>
           )}
-          <label>
+          {!byCode && <label>
             密码
             <input
               key={mode}
@@ -105,10 +169,41 @@ export function AuthModal({
               autoComplete={registering ? "new-password" : "current-password"}
               placeholder="至少 6 个字符"
             />
-          </label>
-          <button className="primary">{registering ? "注册并登录" : "登录"}</button>
+          </label>}
+          <button className="primary">{registering ? "注册并登录" : byCode ? "免密登录" : "登录"}</button>
         </fieldset>
       </form>
+    </Modal>
+  );
+}
+
+export function PreviewModal({ character: c, close, play }: {
+  character: Profile;
+  close: () => void;
+  play: () => void;
+}) {
+  const opening = c.first_message.replaceAll("{{user}}", "你").replaceAll("{{char}}", () => c.name);
+  return (
+    <Modal title={"预览序幕 · " + c.name} close={close}>
+      <div className="stack">
+        <h3>{c.title}</h3>
+        <div className="flex flex-wrap gap-2">
+          {c.tags.map((tag, i) => (
+            <span className="rounded-full bg-violet-400/15 px-3 py-1 text-xs text-violet-100" key={i}>{tag}</span>
+          ))}
+        </div>
+        <p className="text-sm leading-relaxed">{c.synopsis}</p>
+        <small>共 {c.lorebook_count} 条线索 · {c.secret_count} 条隐藏线索　{c.chapter_clue}</small>
+        {opening.split("⸻").map((act, i) => (
+          <section key={i} className="space-y-3 border-t border-white/10 pt-4 leading-loose">
+            <h4 className="text-xs tracking-widest text-violet-300">第 {i + 1} 幕</h4>
+            {parseProse(act).map(({ type, text }, j) => type === "speech"
+              ? <p key={j} className="text-violet-100">“{text}”</p>
+              : <p key={j} className="text-sm text-zinc-300">{text}</p>)}
+          </section>
+        ))}
+        <button className="primary" onClick={play}>立即入戏</button>
+      </div>
     </Modal>
   );
 }
@@ -322,7 +417,7 @@ export function OfflineBanner({
 
 type ProviderFields = Omit<
   Settings,
-  `has_${string}` | `masked_${string}`
+  `has_${string}` | `masked_${string}` | `smtp_${string}` | "video_audio"
 >;
 
 export function SettingsForm({
@@ -347,7 +442,11 @@ export function SettingsForm({
     utility_fast_model: s.utility_fast_model,
     image_base_url: s.image_base_url,
     image_model: s.image_model,
+    video_model: s.video_model,
   });
+  const [videoAudio, setVideoAudio] = useState(s.video_audio);
+  const [smtpHost, setSmtpHost] = useState(s.smtp_host);
+  const [smtpPassword, setSmtpPassword] = useState("");
   const [testing, setTesting] = useState<"primary" | "limitless">();
   const [target, setTarget] = useState<"primary" | "limitless">("primary");
   const [limitlessKey, setLimitlessKey] = useState("");
@@ -414,7 +513,7 @@ export function SettingsForm({
           placeholder={name === "limitless_base_url" ? "留空则共用主对话 Base URL" : undefined}
           name={name}
           type={url ? "url" : "text"}
-          list={name === "image_model" ? "models" : undefined}
+          list={name === "image_model" ? "models" : name === "video_model" ? "video-models" : undefined}
           maxLength={url ? 8000 : 120}
           value={fields[name]}
           onChange={(e) => update({ [name]: e.target.value })}
@@ -461,6 +560,7 @@ export function SettingsForm({
   function patch(): SettingsPatch {
     return {
       ...fields,
+      video_audio: videoAudio,
       api_key: key.trim() || undefined,
       clear_api_key: clear,
       limitless_base_url: fields.limitless_base_url || (s.limitless_base_url ? "" : undefined),
@@ -494,7 +594,15 @@ export function SettingsForm({
       onChange={() => setResult(undefined)}
       onSubmit={(e) => {
         e.preventDefault();
-        run(async () => saved(await api.save(patch())));
+        const form = new FormData(e.currentTarget);
+        run(async () => saved(await api.save({
+          ...patch(),
+          smtp_host: smtpHost.trim(),
+          smtp_port: Number(form.get("smtp_port")),
+          smtp_user: String(form.get("smtp_user")).trim(),
+          smtp_from: String(form.get("smtp_from")).trim(),
+          smtp_password: smtpPassword || undefined,
+        })));
       }}
     >
       <fieldset className="stack min-w-0" disabled={busy}>
@@ -584,7 +692,7 @@ export function SettingsForm({
         </details>
         <details>
           <summary className="flex! w-full py-1 text-[13px] text-violet-200">
-            图像模型与密钥
+            图像与视频模型（拍立得 &amp; 动态影像）
             <span className="ml-auto text-zinc-300">选填</span>
             <ChevronDown size={16} />
           </summary>
@@ -597,6 +705,48 @@ export function SettingsForm({
               <option value="black-forest-labs/FLUX.1-Kontext-dev" />
               <option value="black-forest-labs/FLUX.1-schnell" />
             </datalist>
+            {field("video_model", "视频模型")}
+            <datalist id="video-models">
+              <option value="doubao-seedance-2-5" />
+              <option value="doubao-seedance-2-0-fast" />
+              <option value="doubao-seedance-2-0" />
+              <option value="kling-3.0-turbo" />
+              <option value="happywan-prime" />
+            </datalist>
+            <label className="flex! flex-row! items-center gap-2">
+              <input type="checkbox" name="video_audio" checked={videoAudio}
+                onChange={(e) => setVideoAudio(e.target.checked)} />
+              生成视频环境音
+            </label>
+            <small>动态影像使用 AI Gateway（/yz），优先使用图像密钥，也可共用对话密钥。</small>
+          </div>
+        </details>
+        <details>
+          <summary className="flex! w-full py-1 text-[13px] text-violet-200">
+            邮件验证码 SMTP 配置（选填 · 免费邮箱发信）
+            <ChevronDown className="ml-auto shrink-0" size={16} />
+          </summary>
+          <div className="stack pt-3">
+            <small>465 端口使用 SSL，其他端口使用 STARTTLS。更换服务器后请重新输入授权码。</small>
+            <div className="grid grid-cols-3 gap-2">
+              <label className="col-span-2">SMTP 服务器
+                <input name="smtp_host" value={smtpHost} maxLength={255} placeholder="smtp.example.com"
+                  onChange={(e) => {
+                    setSmtpHost(e.target.value);
+                    setSmtpPassword("");
+                  }} />
+              </label>
+              <label>端口
+                <input name="smtp_port" type="number" defaultValue={s.smtp_port} min={1} max={65535} required />
+              </label>
+            </div>
+            <label>SMTP 用户名<input name="smtp_user" defaultValue={s.smtp_user} maxLength={255} /></label>
+            <label>密码或授权码
+              <input name="smtp_password" type="password" autoComplete="new-password" maxLength={2048}
+                value={smtpPassword} onChange={(e) => setSmtpPassword(e.target.value)}
+                placeholder={smtpHost === s.smtp_host && s.has_smtp_password ? s.masked_smtp_password + " · 留空保留" : "邮箱授权码"} />
+            </label>
+            <label>发件地址<input name="smtp_from" defaultValue={s.smtp_from} maxLength={255} placeholder="默认使用 SMTP 用户名" /></label>
           </div>
         </details>
         <p className="muted">
