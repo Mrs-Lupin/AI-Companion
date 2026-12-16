@@ -369,7 +369,7 @@ const presets = [
     values: {
       base_url: "https://openrouter.ai/api/v1",
       rp_standard_model: "deepseek/deepseek-chat",
-      rp_limitless_model: "anthracite-org/magnum-v4-72b",
+      rp_limitless_model: "x-ai/grok-4.7",
       utility_fast_model: "google/gemini-2.5-flash",
     },
   },
@@ -417,8 +417,11 @@ export function OfflineBanner({
 
 type ProviderFields = Omit<
   Settings,
-  `has_${string}` | `masked_${string}` | `smtp_${string}` | "video_audio"
+  `has_${string}` | `masked_${string}` | `smtp_${string}` | "video_audio" | "active_network_profile"
 >;
+
+const channelLabels = { primary: "主通道", public: "公网通道", limitless: "Limitless" };
+type TestChannel = keyof typeof channelLabels;
 
 export function SettingsForm({
   settings: s,
@@ -434,6 +437,10 @@ export function SettingsForm({
   saved: (s: Settings) => void;
 }) {
   const [fields, setFields] = useState<ProviderFields>({
+    network_mode: s.network_mode,
+    public_base_url: s.public_base_url,
+    public_rp_model: s.public_rp_model,
+    public_utility_model: s.public_utility_model,
     base_url: s.base_url,
     limitless_base_url: s.limitless_base_url,
     embedding_model: s.embedding_model,
@@ -447,8 +454,10 @@ export function SettingsForm({
   const [videoAudio, setVideoAudio] = useState(s.video_audio);
   const [smtpHost, setSmtpHost] = useState(s.smtp_host);
   const [smtpPassword, setSmtpPassword] = useState("");
-  const [testing, setTesting] = useState<"primary" | "limitless">();
-  const [target, setTarget] = useState<"primary" | "limitless">("primary");
+  const [testing, setTesting] = useState<TestChannel>();
+  const [target, setTarget] = useState<TestChannel>("primary");
+  const [publicKey, setPublicKey] = useState("");
+  const [clearPublic, setClearPublic] = useState(false);
   const [limitlessKey, setLimitlessKey] = useState("");
   const [clearLimitless, setClearLimitless] = useState(false);
   const [result, setResult] = useState<SettingsTestResponse>();
@@ -464,8 +473,9 @@ export function SettingsForm({
           <Settings2 /> 当前由站点管理员统一维护模型与图像网关
         </h3>
         <p className="text-sm text-violet-100">
-          {s.has_api_key ? "云端大模型已就绪 (" + s.rp_standard_model + ")"
-            : s.has_limitless_api_key ? "Limitless 通道已配置" : "管理员尚未配置 API Key"}
+          {s.has_api_key || s.has_public_api_key || s.has_limitless_api_key
+            ? "云端大模型已就绪 (" + (s.active_network_profile === "public" ? s.public_rp_model : s.rp_standard_model) + ")"
+            : "管理员尚未配置 API Key"}
         </p>
       </div>
     );
@@ -473,6 +483,8 @@ export function SettingsForm({
   const selected = presets.find((p) => p.values.base_url === fields.base_url);
   const local = selected?.id === "local";
   const changed = fields.base_url.trim().replace(/\/+$/, "") !== s.base_url.replace(/\/+$/, "");
+  const publicChanged =
+    fields.public_base_url.trim().replace(/\/+$/, "") !== s.public_base_url.replace(/\/+$/, "");
   const limitlessChanged =
     fields.limitless_base_url.trim().replace(/\/+$/, "") !== s.limitless_base_url.replace(/\/+$/, "") ||
     (!fields.limitless_base_url.trim() && changed);
@@ -484,6 +496,10 @@ export function SettingsForm({
     (imageChanged || !s.has_image_api_key || clearImage);
 
   function update(values: Partial<ProviderFields>) {
+    if (values.public_base_url !== undefined && values.public_base_url !== fields.public_base_url) {
+      setPublicKey("");
+      setClearPublic(false);
+    }
     if (values.base_url !== undefined && values.base_url !== fields.base_url) {
       setKey("");
       setClear(false);
@@ -521,9 +537,11 @@ export function SettingsForm({
       </label>
     );
   }
-  function secret(channel: "primary" | "limitless" | "image") {
+  function secret(channel: TestChannel | "image") {
     const [label, name, mask, modified, value, setValue, clearing, setClearing] = ({
       primary: ["对话", "api_key", s.masked_api_key, changed, key, setKey, clear, setClear],
+      public: ["公网", "public_api_key", s.masked_public_api_key, publicChanged,
+        publicKey, setPublicKey, clearPublic, setClearPublic],
       limitless: ["Limitless", "limitless_api_key", s.masked_limitless_api_key, limitlessChanged,
         limitlessKey, setLimitlessKey, clearLimitless, setClearLimitless],
       image: ["图像", "image_api_key", s.masked_image_api_key, imageChanged, imageKey, setImageKey,
@@ -563,13 +581,15 @@ export function SettingsForm({
       video_audio: videoAudio,
       api_key: key.trim() || undefined,
       clear_api_key: clear,
+      public_api_key: publicKey.trim() || undefined,
+      clear_public_api_key: clearPublic,
       limitless_base_url: fields.limitless_base_url || (s.limitless_base_url ? "" : undefined),
       limitless_api_key: limitlessKey.trim() || undefined,
       clear_limitless_api_key: clearLimitless,
       image_api_key: clearImage ? "" : imageKey.trim() || undefined,
     };
   }
-  function test(channel: "primary" | "limitless") {
+  function test(channel: TestChannel) {
     run(async () => {
       setTesting(channel);
       setTarget(channel);
@@ -579,7 +599,8 @@ export function SettingsForm({
       } catch (e) {
         setResult({
           ok: false,
-          model: channel === "primary" ? fields.rp_standard_model : fields.rp_limitless_model,
+          model: { primary: fields.rp_standard_model, public: fields.public_rp_model,
+            limitless: fields.rp_limitless_model }[channel],
           preview: "",
           latency_ms: 0,
           error: reason(e),
@@ -658,6 +679,41 @@ export function SettingsForm({
         </details>
         <details>
           <summary className="flex! w-full py-1 text-[13px] text-violet-200">
+            公网部署网关（DeepSeek Tavern · 本地内网 / 公网自动切换）
+            <ChevronDown className="ml-auto shrink-0" size={16} />
+          </summary>
+          <div className="stack pt-3">
+            <span className="self-start rounded-full bg-emerald-400/10 px-3 py-1 text-xs text-emerald-200">
+              {s.active_network_profile === "public" ? "当前生效：公网网关 (DeepSeek Tavern)" : "当前生效：本地内网 / 主网关"}
+            </span>
+            <label>
+              环境路由策略
+              <select name="network_mode" value={fields.network_mode}
+                onChange={(e) => update({ network_mode: e.target.value as Settings["network_mode"] })}>
+                <option value="auto">自动识别（本地走内网网关 / 公网走 DeepSeek Tavern）</option>
+                <option value="intranet">仅走本地内网 / 主对话网关</option>
+                <option value="public">强制走公网网关</option>
+              </select>
+            </label>
+            <small>自动模式下，配置公网密钥后，内网不可达时会将剧情、辅助请求和朗读台词发送到公网网关。</small>
+            <button type="button" className="secondary" onClick={() => update({
+              public_base_url: "https://deepseektavern.com/v1",
+              public_rp_model: "deepseek-tavern-v2-pro-low-pure",
+              public_utility_model: "deepseek-v4-flash",
+            })}>
+              填入 DeepSeek Tavern 公网预设
+            </button>
+            {field("public_base_url", "公网 Base URL")}
+            {secret("public")}
+            {field("public_rp_model", "公网主剧情模型")}
+            {field("public_utility_model", "公网快速辅助模型")}
+            <button type="button" className="secondary" disabled={clearPublic} onClick={() => test("public")}>
+              <Cable /> {testing === "public" ? "测试中…" : "测试公网通道"}
+            </button>
+          </div>
+        </details>
+        <details>
+          <summary className="flex! w-full py-1 text-[13px] text-violet-200">
             Limitless 独立破限网关（选填 · 双网关分流）
             <ChevronDown className="ml-auto shrink-0" size={16} />
           </summary>
@@ -666,9 +722,9 @@ export function SettingsForm({
             <div className="flex flex-wrap gap-2 text-xs">
               <button type="button" className="secondary" onClick={() => update({
                 limitless_base_url: "https://openrouter.ai/api/v1",
-                rp_limitless_model: "anthracite-org/magnum-v4-72b",
+                rp_limitless_model: "x-ai/grok-4.7",
               })}>
-                填入 OpenRouter 破限预设 (Magnum-72B)
+                填入 OpenRouter 破限预设 (Grok-4.7)
               </button>
               <button type="button" className="secondary" onClick={() => {
                 update({
@@ -753,6 +809,7 @@ export function SettingsForm({
           密钥明文保存在本机后端。云端服务将收到相关剧情。更换地址后，请重新填写对应密钥。
         </p>
         {((s.has_api_key && changed && !key.trim()) ||
+          (s.has_public_api_key && publicChanged && !publicKey.trim()) ||
           (s.has_limitless_api_key && limitlessChanged && !limitlessKey.trim()) ||
           (s.has_image_api_key && imageChanged && !imageKey.trim())) && (
           <p role="alert" className="text-xs text-amber-200">
@@ -762,14 +819,14 @@ export function SettingsForm({
         {result &&
           (result.ok ? (
             <div role="status" className="rounded-lg bg-emerald-400/10 px-3 py-2 text-emerald-200">
-              <strong>✓ {target === "limitless" ? "Limitless" : "主通道"} 连接成功 ({result.latency_ms}ms)</strong>
+              <strong>✓ {channelLabels[target]} 连接成功 ({result.latency_ms}ms)</strong>
               <p className="text-xs">
                 {result.model} · {result.preview}
               </p>
             </div>
           ) : (
             <p role="alert" className="rounded-lg bg-red-400/10 px-3 py-2 text-red-200">
-              {target === "limitless" ? "Limitless" : "主通道"} · {result.error}
+              {channelLabels[target]} · {result.error}
             </p>
           ))}
         <div className="grid grid-cols-2 gap-2 max-sm:text-xs">

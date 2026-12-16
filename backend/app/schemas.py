@@ -77,6 +77,12 @@ class BookmarksResponse(BaseModel):
 
 
 class SettingsPatch(Request):
+    network_mode: Literal["auto", "intranet", "public"] | None = None
+    public_api_key: str | None = Field(None, max_length=2048)
+    clear_public_api_key: bool = False
+    public_base_url: Text | None = None
+    public_rp_model: Label | None = None
+    public_utility_model: Label | None = None
     smtp_host: str | None = Field(None, max_length=255)
     smtp_port: int | None = Field(None, ge=1, le=65535)
     smtp_user: str | None = Field(None, max_length=255)
@@ -98,20 +104,20 @@ class SettingsPatch(Request):
     video_model: Label | None = None
     video_audio: bool | None = None
 
-    @field_validator("base_url", "limitless_base_url", "image_base_url")
+    @field_validator("base_url", "public_base_url", "limitless_base_url", "image_base_url")
     @classmethod
     def provider_url(cls, value):
         if value:
             parts = urlsplit(value)
             if (parts.scheme not in {"http", "https"} or not parts.hostname or parts.username
-                    or parts.password or parts.query or parts.fragment):
+                    or parts.password or parts.query or parts.fragment or parts.port == 0):
                 raise ValueError("Expected an HTTP(S) API base URL without credentials or query")
         return value
 
 
 class SettingsTestRequest(SettingsPatch):
     """Temporary overrides only. Testing never updates saved settings."""
-    target: Literal["primary", "limitless"] = "primary"
+    target: Literal["primary", "public", "limitless"] = "primary"
 
 
 class SettingsTestResponse(BaseModel):
@@ -123,6 +129,13 @@ class SettingsTestResponse(BaseModel):
 
 
 class PublicSettings(BaseModel):
+    network_mode: Literal["auto", "intranet", "public"]
+    active_network_profile: Literal["intranet", "public"]
+    has_public_api_key: bool
+    masked_public_api_key: str
+    public_base_url: str
+    public_rp_model: str
+    public_utility_model: str
     smtp_host: str
     smtp_port: int
     smtp_user: str
@@ -225,11 +238,14 @@ class TTSRequest(Request):
     session_id: Label | None = None
     text: Text
     character_id: Label
+    action_context: str | None = Field(None, max_length=500)
+    mood: str | None = Field(None, max_length=120)
 
 
 class TTSResponse(BaseModel):
     audio_url: str | None
-    provider: Literal["browser", "doubao-seed-tts-2.0"]
+    provider: Literal["browser", "doubao-seed-tts-2.0", "tavern-speech-2.8-turbo"]
+    voice_direction: str | None = None
 
 
 class Photo(Request):

@@ -43,7 +43,8 @@ def estimate_tokens(payload) -> int:
 def scrub(text: str | None, cfg) -> str | None:
     if not text:
         return text
-    secrets = [getattr(cfg, key, "") for key in ("api_key", "limitless_api_key", "image_api_key", "smtp_password")]
+    secrets = [getattr(cfg, key, "") for key in (
+        "api_key", "public_api_key", "limitless_api_key", "image_api_key", "smtp_password")]
     for secret in sorted(filter(None, secrets), key=len, reverse=True):
         text = text.replace(secret, "****")
     return text[:240]

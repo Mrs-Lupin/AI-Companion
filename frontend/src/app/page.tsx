@@ -89,6 +89,8 @@ export default function Discover() {
   const [search, setSearch] = useState("");
   const afterLogin = useRef<Action | undefined>(undefined);
   const auth = data?.auth;
+  const settings = data?.settings;
+  const hasLiveModel = Boolean(settings?.has_api_key || settings?.has_public_api_key || settings?.has_limitless_api_key);
   const wallet = useWallet(auth?.user);
   const marks = data?.marks ?? [];
 
@@ -243,8 +245,8 @@ export default function Discover() {
             onClick={() => requireAuth(() => show("settings"))}
             title="模型与图像 API 设置"
           >
-            <i className={data?.settings.has_api_key ? "live" : ""} />
-            {!data ? "连接中" : data.settings.has_api_key ? "大模型已配置" : "离线演示"}
+            <i className={hasLiveModel ? "live" : ""} />
+            {!data ? "连接中" : hasLiveModel ? "大模型已配置" : "离线演示"}
             <Settings2 size={15} />
           </button>
           <nav className="ml-auto flex items-center gap-3 max-[1080px]:order-last max-[1080px]:w-full max-[1080px]:justify-end">
@@ -320,7 +322,7 @@ export default function Discover() {
         </div>
       </header>
       <main className="wrap feed">
-        {data && !data.settings.has_api_key && (
+        {data && !hasLiveModel && (
           <OfflineBanner
             readOnly={auth?.user?.role === "user"}
             busy={!!busy}

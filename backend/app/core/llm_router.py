@@ -26,9 +26,54 @@ def refusal(text):
     return bool(REFUSAL.match(text.lstrip(' \r\n\t*"#“')))
 
 
+THINK_END = re.compile(r"</think>", re.I)
+CONTENT_END = re.compile(r"</content>", re.I)
+WRAPPER_END = re.compile(r"</content>(?=\s*(?:$|<(?:state|choices)\b))", re.I)
+
+
+def _hold_partial_close(text: str) -> str:
+    start = text.rfind("<", -len("</content>"))
+    if start >= 0 and "</content>".startswith(text[start:].lower()):
+        return text[:start]
+    return text
+
+
+def _strip_model_prefix(raw: str, streaming: bool) -> tuple[str, bool]:
+    """Keep trailing whitespace intact so subsequent deltas can complete the line."""
+    text = raw.lstrip()
+    while text[:7].lower() == "<think>":
+        end = THINK_END.search(text)
+        if not end and streaming:
+            return "", True
+        text = text[end.end() if end else 7:].lstrip()
+    if streaming and len(text) < 9 and any(tag.startswith(text.lower()) for tag in ("<think>", "<content>")):
+        return "", True
+    if text[:9].lower() == "<content>":
+        text = text[9:].lstrip()
+    return text, False
+
+
+def clean_model_output(raw: str, *, streaming: bool = False) -> tuple[str, bool]:
+    """Return visible output and whether a split opening or reasoning block is pending."""
+    text, pending = _strip_model_prefix(raw, streaming)
+    if streaming:
+        text = _hold_partial_close(text)
+    # State and choices may follow the closing wrapper. Keep them for parse_choices.
+    text = WRAPPER_END.sub("", text)
+    return text.rstrip(), pending
+
+
+def _stream_prose(suffix: str) -> tuple[str, bool]:
+    """Keep the closing wrapper out of SSE even when it spans several deltas."""
+    if end := CONTENT_END.search(suffix):
+        return split_prose(suffix[:end.start()])[0], True
+    return split_prose(_hold_partial_close(suffix))
+
+
 def format_prose(text):
     """Normalize only standalone dialogue. Leave quotes inside narration intact."""
-    return re.sub(r'^([ \t]*)“([^“”\r\n]+)”([ \t]*\r?)$', r'\1"\2"\3', text.strip(), flags=re.M)
+    text = re.sub(r'^([ \t]*)“([^“”\r\n]+)”([ \t]*\r?)$', r'\1"\2"\3', text.strip(), flags=re.M)
+    return re.sub(r'^([ \t]*)「([^「」\r\n]+)」([ \t]*\r?)$', r'\1"\2"\3', text, flags=re.M)
 
 
 class ModelRefusal(Exception):
@@ -234,7 +279,8 @@ class LLMRouter:
                 if isinstance(reasoning, str) and reasoning.strip():
                     return "连接成功"
                 raise ValueError("empty reply")
-            return reply.strip().replace(self.config.api_key, "****")[:120]
+            reply, _ = clean_model_output(reply, streaming=True)
+            return reply.replace(self.config.api_key, "****")[:120] or "连接成功"
 
     def _record(self, url, model, status, started, prompt_tokens, raw, *, first=None,
                 limitless=False, error=None, utility=False):
@@ -269,7 +315,9 @@ class LLMRouter:
                     body = res.json()
                     self.usage = body.get("usage")
                     raw = body["choices"][0]["message"]["content"]
-                    obj = json.loads(raw)
+                    cleaned, _ = clean_model_output(raw)
+                    fence = re.fullmatch(r'```(?:json)?\s*(.*?)\s*```', cleaned, re.I | re.S)
+                    obj = json.loads(fence[1] if fence else cleaned)
                     if not isinstance(obj, dict):
                         raise ValueError("expected object")
                 self._record(self.config.base_url, model, "ok", started, prompt_tokens, raw, utility=True)
@@ -340,25 +388,38 @@ class LLMRouter:
         for idx, (base_url, api_key, model) in enumerate(channels):
             started, first, self.usage = perf_counter(), None, {}
             raw, sent, in_tail = "", 0, False
+            pending = False
+            received = 0
             try:
                 async with aclosing(self._tokens(model, messages, stream, angle, base_url=base_url, api_key=api_key)) as tokens:
                     async for token in tokens:
                         if first is None:
                             first = round((perf_counter() - started) * 1000)
-                        raw = (raw + token).lstrip()
-                        if len(raw) > 64000:
+                        raw += token
+                        received += len(token)
+                        if received > 64000:
                             raise ValueError("oversize model response")
-                        if not sent and refusal(raw[:36]):
-                            raise ModelRefusal
-                        # Allow a few extra characters for a split English refusal after an apology.
-                        window = 36 if raw[:5].lower().startswith(("i'", "i’", "i am", "sorry")) else 28
-                        if not stream or in_tail or len(raw) < window:
+                        if not sent:
+                            cleaned, pending = _strip_model_prefix(raw, stream)
+                            if pending:
+                                continue
+                            if refusal(cleaned[:36]):
+                                raise ModelRefusal
+                            # Allow a few extra characters for a split English refusal after an apology.
+                            window = 36 if cleaned[:5].lower().startswith(("i'", "i’", "i am", "sorry")) else 28
+                            if not stream or len(cleaned) < window:
+                                continue
+                            raw = cleaned
+                        if in_tail:
                             continue
                         # Only rescan the unsent suffix, including any split tag or blank line.
-                        visible, in_tail = split_prose(raw[sent:])
+                        visible, in_tail = _stream_prose(raw[sent:])
                         if visible:
                             sent += len(visible)
                             yield visible
+                if pending:
+                    raise ValueError("incomplete model output")
+                raw, _ = clean_model_output(raw, streaming=stream)
                 content, options = parse_choices(raw, choices)
                 if not content:
                     raise ValueError("empty model response")

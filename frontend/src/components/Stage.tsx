@@ -1,6 +1,6 @@
 "use client";
 import { useRouter } from "next/navigation";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   Activity,
   Film,
@@ -35,8 +35,8 @@ import type {
   Settings,
 } from "@/lib/types";
 import { Loading, Modal, Portrait, Picture, HistoryList, safeImage, illustrated } from "./UI";
-import { Dossier } from "./Profile";
-import { Story, type Edit } from "./Story";
+import { Dossier, StageVideo } from "./Profile";
+import { Story, useVoice, type Edit } from "./Story";
 import { Composer, type Tool } from "./Composer";
 import { AuthModal, OfflineBanner, SettingsForm } from "./Creator";
 import { MemoryArchive, TimeSkip, WhatIf, Personas, PhoneView, Photo, Notebook } from "./Extras";
@@ -60,6 +60,10 @@ const titles = {
 };
 type Panel = keyof typeof titles;
 type Game = { s: Session; c: Profile };
+
+function hasLiveModel(settings: Settings) {
+  return settings.has_api_key || settings.has_public_api_key || settings.has_limitless_api_key;
+}
 
 function coverFields({ cover_video_url, cover_video_status, cover_video_error }: Profile) {
   return { cover_video_url, cover_video_status, cover_video_error };
@@ -142,6 +146,49 @@ export default function Stage({ id }: { id: string }) {
   );
 }
 
+// Match the existing CSS breakpoint so a hidden aside never owns the decoder.
+const desktopQuery = "(min-width: 831px)";
+function watchDesktop(change: () => void) {
+  const query = window.matchMedia(desktopQuery);
+  query.addEventListener("change", change);
+  return () => query.removeEventListener("change", change);
+}
+
+// Photo owns its controls. Preserve a manual pause across visibility changes.
+function usePhotoVideo(src: string | undefined, covered: boolean) {
+  const frame = useRef<HTMLDivElement>(null);
+  const resume = useRef(true);
+  useLayoutEffect(() => {
+    const video = frame.current?.querySelector("video");
+    if (!video || !src) return;
+    if (!video.hasAttribute("src")) video.src = src;
+    video.autoplay = false;
+    resume.current = true;
+    return () => {
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+    };
+  }, [src]);
+  useLayoutEffect(() => {
+    const video = frame.current?.querySelector("video");
+    if (!video || !src) return;
+    const sync = () => {
+      if (document.hidden || covered) {
+        resume.current ||= !video.paused;
+        video.pause();
+      } else if (resume.current) {
+        resume.current = false;
+        void video.play().catch(() => {});
+      }
+    };
+    sync();
+    document.addEventListener("visibilitychange", sync);
+    return () => document.removeEventListener("visibilitychange", sync);
+  }, [src, covered]);
+  return frame;
+}
+
 function Player({
   initial,
   initialSettings,
@@ -180,9 +227,32 @@ function Player({
   const controller = useRef<AbortController | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const scene = s.scene_play_mode;
+  const voice = useVoice(s.character_id, s.id, s.current_mood);
+  const desktop = useSyncExternalStore(watchDesktop, () => window.matchMedia(desktopQuery).matches, () => true);
+  const leftStageVisible = desktop && !scene && !collapsed;
+  const modalOpen = Boolean(panel || wallet.dialogs);
+  const photoVideo = panel === "photo" ? safeImage(photo?.video_url || "") : undefined;
+  const photoFrame = usePhotoVideo(photoVideo, Boolean(wallet.dialogs));
+  const stageEl = useRef<HTMLElement>(null);
+  const rafRef = useRef<number | null>(null);
+  const pointer = useRef({ x: 0, y: 0 });
+  function parallax(x = 0, y = 0) {
+    pointer.current.x = x;
+    pointer.current.y = y;
+    if (rafRef.current !== null) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      const style = stageEl.current?.style;
+      const normalize = (value: number) => Math.max(-1, Math.min(1, value)).toFixed(3);
+      style?.setProperty("--px", normalize(pointer.current.x));
+      style?.setProperty("--py", normalize(pointer.current.y));
+    });
+  }
+
   const bg = safeImage(s.active_bg_url || "");
   const videoBg = safeImage(s.active_video_url || "");
   const videoMuted = !videoBg || audibleVideo !== videoBg;
+  const toggleAudio = videoBg ? () => setAudibleVideo(videoMuted ? videoBg : undefined) : undefined;
   const backdrop = illustrated(c) ? "/scene_" + c.id.slice(5) + ".webp" : undefined;
 
   useEffect(() => {
@@ -215,6 +285,7 @@ function Player({
     return () => {
       controller.current?.abort();
       clearTimeout(timer.current);
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
     };
   }, []);
   function notify(messages: string[], diary?: string) {
@@ -509,6 +580,12 @@ function Player({
   const dossier = { s, c, inspect, busy, activateVideo, generateCover: isAdmin || c.is_owner ? generateCover : undefined };
   return (
     <main
+      ref={stageEl}
+      onPointerMove={(e) => {
+        if (!leftStageVisible || modalOpen || e.pointerType === "touch") return;
+        parallax(2 * e.clientX / window.innerWidth - 1, 2 * e.clientY / window.innerHeight - 1);
+      }}
+      onPointerLeave={() => parallax()}
       className={"stage" + (scene ? " scene" : "") + (collapsed ? " collapsed" : "")}
       style={{ background: c.scene_bg_css }}
     >
@@ -521,9 +598,8 @@ function Player({
           alt=""
         />
       )}
-      {videoBg && (
-        <video key={videoBg} src={videoBg} className="backdrop active-bg object-cover"
-          autoPlay muted={videoMuted} loop playsInline aria-hidden />
+      {videoBg && !leftStageVisible && !photoVideo && (
+        <StageVideo key={videoBg} src={videoBg} muted={videoMuted} asleep={modalOpen} />
       )}
       <div className="vignette" />
       <div className="stage-inner">
@@ -540,10 +616,11 @@ function Player({
             {wallet.badge}
             {videoBg && (
               <>
-                <button className="icon" title="开关动态背景环境音" aria-pressed={!videoMuted}
-                  onClick={() => setAudibleVideo(videoMuted ? videoBg : undefined)}>
-                  {videoMuted ? <VolumeX /> : <Volume2 />}
-                </button>
+                {!leftStageVisible && (
+                  <button className="icon" title="开关动态背景环境音" aria-pressed={!videoMuted} onClick={toggleAudio}>
+                    {videoMuted ? <VolumeX /> : <Volume2 />}
+                  </button>
+                )}
                 <button className="icon" title="切换回静态背景" aria-pressed={true} disabled={busy}
                   onClick={() => run(async () => {
                     await update({ active_video_url: "" });
@@ -592,15 +669,23 @@ function Player({
           </div>
         </header>
         <div className="stage-body">
-          {!scene &&
+          {desktop && !scene &&
             (collapsed ? (
-              <button title="退出全屏场景" className="reveal" onClick={() => setCollapsed(false)}>
+              <button title="显示舞台" className="reveal" onClick={() => setCollapsed(false)}>
                 <PanelLeftOpen />
-                显示档案
+                显示舞台
               </button>
             ) : (
               <aside className="glass">
-                <Dossier {...dossier} hide={() => setCollapsed(true)} />
+                <Dossier
+                  {...dossier}
+                  hide={() => setCollapsed(true)}
+                  voice={voice}
+                  modalOpen={modalOpen}
+                  audible={!videoMuted}
+                  toggleAudible={toggleAudio}
+                  videoEnabled={!photoVideo}
+                />
               </aside>
             ))}
           <section className="chat glass">
@@ -621,6 +706,7 @@ function Player({
             </details>
             <Story
               key={String(scene)}
+              voice={voice}
               session={s}
               pending={pending}
               partial={partial}
@@ -637,7 +723,7 @@ function Player({
                 show("pin");
               }}
             />
-            {!settings.has_api_key && !settings.has_limitless_api_key && (
+            {!hasLiveModel(settings) && (
               <OfflineBanner chat readOnly={!isAdmin} busy={busy} open={() => show("settings")} />
             )}
             <Composer
@@ -703,11 +789,11 @@ function Player({
               saved={(next) => {
                 setSettings(next);
                 show();
-                notify([next.has_api_key || next.has_limitless_api_key ? "模型配置已保存" : "已切换至离线演示"]);
+                notify([hasLiveModel(next) ? "模型配置已保存" : "已切换至离线演示"]);
               }}
             />
           )}
-          {panel === "profile" && <Dossier {...dossier} />}
+          {panel === "profile" && <Dossier {...dossier} videoEnabled={false} />}
           {panel === "lore" && lore && (
             <div className="journal">
               {lore.is_unlocked ? (
@@ -748,16 +834,18 @@ function Player({
           {panel === "timeskip" && <TimeSkip s={s} busy={busy} onTrigger={checkTime} />}
           {panel === "phone" && phone && <PhoneView phone={phone} />}
           {panel === "photo" && photo && (
-            <Photo moment={photo} busy={busy}
-              animate={() => run(async () => {
-                const next = await api.animateMoment(s.id, photo.id);
-                setGame((prev) => ({
-                  ...prev,
-                  s: { ...prev.s, moments: prev.s.moments.map((m) => m.id === next.id ? next : m) },
-                }));
-              })}
-              activate={activateVideo}
-            />
+            <div ref={photoFrame}>
+              <Photo moment={photo} busy={busy}
+                animate={() => run(async () => {
+                  const next = await api.animateMoment(s.id, photo.id);
+                  setGame((prev) => ({
+                    ...prev,
+                    s: { ...prev.s, moments: prev.s.moments.map((m) => m.id === next.id ? next : m) },
+                  }));
+                })}
+                activate={activateVideo}
+              />
+            </div>
           )}
           {panel === "branch" && (
             <WhatIf
@@ -770,7 +858,10 @@ function Player({
           {panel === "timelines" && <HistoryList rows={rows} activeId={s.id} onDelete={deleteSession} />}
           {(panel === "diary" || panel === "album") && (
             <Notebook
-              s={s}
+              // Use still thumbnails. Selection resolves the original movie by id.
+              s={{ ...s, moments: s.moments.map((m) => m.video_url ? {
+                ...m, video_url: null, video_status: undefined, location_stamp: "动态影像 · " + m.location_stamp,
+              } : m) }}
               album={panel === "album"}
               select={(m) => {
                 setPhotoId(m.id);

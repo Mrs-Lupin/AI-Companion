@@ -34,6 +34,8 @@ import type {
   TTSResponse,
 } from "./types";
 
+export type TTSContext = { session_id?: string; action_context?: string; mood?: string };
+
 const envBase = process.env.NEXT_PUBLIC_API_BASE_URL;
 export const rawBase = (envBase ?? (process.env.NODE_ENV === "production" ? "" : "http://127.0.0.1:8000")).replace(
   /\/+$/,
@@ -248,10 +250,16 @@ export const api = {
   removeBookmark: (cid: string) => json<Bookmarks>("/bookmarks/" + encodeURIComponent(cid), "DELETE"),
 
   health: () => json<Health>("/health"),
-  async tts(text: string, characterId: string, signal?: AbortSignal): Promise<TTSResponse> {
+  async tts(text: string, characterId: string, signal?: AbortSignal, context?: TTSContext): Promise<TTSResponse> {
     try {
-      const session_id = window.location.pathname.match(/^\/play\/(session_[a-f0-9]+)\/?$/)?.[1];
-      const r = await request("/tts", "POST", { text, character_id: characterId, session_id }, signal);
+      const session_id = context?.session_id ?? window.location.pathname.match(/^\/play\/(session_[a-f0-9]+)\/?$/)?.[1];
+      const r = await request("/tts", "POST", {
+        text,
+        character_id: characterId,
+        session_id,
+        action_context: context?.action_context || undefined,
+        mood: context?.mood || undefined,
+      }, signal);
       if (r.status !== 204) return await r.json();
     } catch (e) {
       const unavailable = e instanceof ApiError && (e.status === 404 || e.status === 503);
@@ -259,10 +267,10 @@ export const api = {
     } finally {
       walletDirty();
     }
-    return { provider: "browser", audio_url: null };
+    return { provider: "browser", audio_url: null, voice_direction: null };
   },
   settings: () => json<Settings>("/settings"),
-  testSettings: (patch: SettingsPatch & { target?: "primary" | "limitless" }) =>
+  testSettings: (patch: SettingsPatch & { target?: "primary" | "public" | "limitless" }) =>
     json<SettingsTestResponse>("/settings/test", "POST", patch),
   save: (patch: SettingsPatch) => json<Settings>("/settings", "POST", patch),
   characters: () => json<Character[]>("/characters"),

@@ -38,8 +38,8 @@ export interface Health {
   live_video_configured: boolean;
 }
 export type TTSResponse =
-  | { provider: "doubao-seed-tts-2.0"; audio_url: string }
-  | { provider: "browser"; audio_url: null };
+  | { provider: "doubao-seed-tts-2.0" | "tavern-speech-2.8-turbo"; audio_url: string; voice_direction?: string | null }
+  | { provider: "browser"; audio_url: null; voice_direction?: null };
 
 export interface SettingsTestResponse {
   ok: boolean;
@@ -49,6 +49,13 @@ export interface SettingsTestResponse {
   error: string | null;
 }
 export interface Settings {
+  network_mode: "auto" | "intranet" | "public";
+  active_network_profile: "intranet" | "public";
+  has_public_api_key: boolean;
+  masked_public_api_key: string;
+  public_base_url: string;
+  public_rp_model: string;
+  public_utility_model: string;
   smtp_host: string;
   smtp_port: number;
   smtp_user: string;
@@ -74,10 +81,12 @@ export interface Settings {
   video_audio: boolean;
 }
 export type SettingsPatch = Partial<
-  Omit<Settings, "smtp_configured" | `has_${string}` | `masked_${string}`> & {
+  Omit<Settings, "smtp_configured" | "active_network_profile" | `has_${string}` | `masked_${string}`> & {
     smtp_password: string;
     api_key: string;
     clear_api_key: boolean;
+    public_api_key: string;
+    clear_public_api_key: boolean;
     limitless_api_key: string;
     clear_limitless_api_key: boolean;
     image_api_key: string;

@@ -4,6 +4,8 @@ services:
     build:
       context: ../backend
       dockerfile: ../deploy/backend.Dockerfile
+    environment:
+      - TIPSY_NETWORK_MODE=${TIPSY_NETWORK_MODE:-public}
     volumes:
       - /opt/velvet/data:/data
       - ../frontend/public:/app/frontend/public:ro

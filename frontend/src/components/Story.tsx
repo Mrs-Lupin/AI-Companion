@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useLayoutEffect } from "react";
+import { useCallback, useState, useEffect, useRef, useLayoutEffect } from "react";
 import {
   AudioLines,
   GitBranch,
@@ -17,37 +17,185 @@ import { api, reason } from "@/lib/api";
 import { active, type Message, type Session } from "@/lib/types";
 import { Loading } from "./UI";
 
-type Voice = ReturnType<typeof useVoice>;
-function useVoice(characterId: string) {
+export type Voice = ReturnType<typeof useVoice>;
+const whisperCue = /耳廓|耳畔|耳边|贴近|俯身|凑近|压低|低语|耳语|气音|气息|呼吸灼热|呼吸凌乱|喉结|沙哑|低哑|呢喃|轻声|…|\.{3,}/;
+
+let sharedAudioCtx: AudioContext | null = null;
+
+function prepareAudio() {
+  // Unlock the context during the click, before waiting for TTS.
+  try {
+    if (!sharedAudioCtx || sharedAudioCtx.state === "closed") sharedAudioCtx = new AudioContext();
+    if (sharedAudioCtx.state === "suspended") void sharedAudioCtx.resume().catch(() => {});
+    return sharedAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
+const vocalBins = [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16];
+
+function resetMeter(el: HTMLElement | null) {
+  if (!el) return;
+  el.style.setProperty("--voice-energy", "0");
+  vocalBins.forEach((_, i) => el.style.setProperty("--b" + i, "0.16"));
+}
+
+function animateMeter(stage: { current: HTMLElement | null }, text: string, analyser?: AnalyserNode) {
+  const bins = new Uint8Array(analyser?.frequencyBinCount ?? 0);
+  const start = performance.now();
+  let frame: number;
+  function tick(now: number) {
+    const el = stage.current;
+    if (el) {
+      const t = (now - start) / 1000;
+      analyser?.getByteFrequencyData(bins);
+      const pause = /[，。！？、；：…,.!?]/.test(text[Math.floor(t * 4.5) % text.length]);
+      const cadence = pause ? 0.06 : 0.6 + 0.25 * Math.sin(t * 24) + 0.14 * Math.sin(t * 11);
+      let energy = 0;
+      for (let i = 0; i < vocalBins.length; i++) {
+        const bin = vocalBins[i];
+        // Emphasize lower formants while retaining some treble detail.
+        const level = analyser
+          ? Math.min(1, (bins[bin] * 0.8 + bins[bin + 1] * 0.2) / 255 * (i < 5 ? 1.15 : 1))
+          : cadence * (0.72 + 0.28 * Math.sin(i * 1.7 + t * 14)) * (1 - i * 0.035);
+        energy += level;
+        el.style.setProperty("--b" + i, (0.14 + 0.86 * level).toFixed(3));
+      }
+      el.style.setProperty("--voice-energy", (energy / vocalBins.length).toFixed(3));
+    }
+    frame = requestAnimationFrame(tick);
+  }
+  frame = requestAnimationFrame(tick);
+  return () => cancelAnimationFrame(frame);
+}
+
+function playRecording(
+  url: string,
+  context: AudioContext | null,
+  signal: AbortSignal,
+  started: (analyser?: AnalyserNode) => void,
+  finish: (error?: string) => void,
+) {
+  function attempt(ctx: AudioContext | null) {
+    const cors = ctx && /^https?:/i.test(url);
+    const audio = cors ? new Audio() : new Audio(url);
+    let source: MediaElementAudioSourceNode | undefined;
+    let analyser: AnalyserNode | undefined;
+    let playing = false;
+    let disposed = false;
+    function release() {
+      disposed = true;
+      signal.removeEventListener("abort", release);
+      audio.onplaying = audio.onended = audio.onerror = null;
+      audio.pause();
+      try {
+        source?.disconnect();
+        analyser?.disconnect();
+      } catch {
+        // A failed graph may already be disconnected. Still release the media.
+      }
+      audio.removeAttribute("src");
+      audio.load();
+    }
+    function failed() {
+      // A failed CORS request can fire both an error event and a rejected play promise.
+      if (disposed) return;
+      if (ctx && !playing) {
+        release();
+        attempt(null);
+      } else {
+        finish("音频播放失败，请检查浏览器播放权限或重试。");
+      }
+    }
+    signal.addEventListener("abort", release, { once: true });
+    audio.onended = () => finish();
+    audio.onerror = failed;
+    audio.onplaying = () => {
+      if (playing || disposed) return;
+      if (ctx && ctx.state !== "running") return failed();
+      playing = true;
+      started(analyser);
+    };
+    try {
+      if (cors) {
+        audio.crossOrigin = "anonymous";
+        audio.src = url;
+      }
+      if (ctx) {
+        analyser = ctx.createAnalyser();
+        analyser.fftSize = 64;
+        analyser.smoothingTimeConstant = 0.76;
+        source = ctx.createMediaElementSource(audio);
+        source.connect(analyser);
+        analyser.connect(ctx.destination);
+      }
+      void audio.play().catch(failed);
+    } catch {
+      failed();
+    }
+  }
+  // A non-CORS media source would silently output zeros through Web Audio.
+  attempt(context?.state === "running" && /^(data:|https?:)/i.test(url) ? context : null);
+}
+
+export function useVoice(characterId: string, sessionId?: string, mood?: string) {
   const [playing, setPlaying] = useState("");
+  const [direction, setDirection] = useState("");
   const [loading, setLoading] = useState("");
+  const [spokenText, setSpokenText] = useState("");
   const [warning, setWarning] = useState("");
   const current = useRef<AbortController | null>(null);
+  const stage = useRef<HTMLElement | null>(null);
+  const registerStage = useCallback((el: HTMLElement | null) => {
+    resetMeter(stage.current);
+    stage.current = el;
+    resetMeter(el);
+  }, []);
   useEffect(() => () => current.current?.abort(), []);
 
-  async function speak(id: string, text: string) {
+  function stop() {
     current.current?.abort();
     current.current = null;
     setPlaying("");
+    setDirection("");
     setLoading("");
+    setSpokenText("");
     setWarning("");
-    if (playing === id || loading === id) return;
+    resetMeter(stage.current);
+  }
 
+  async function speak(id: string, text: string, actionContext?: string) {
+    stop();
+    text = text.trim();
+    if (!text || playing === id || loading === id) return;
+
+    const context = prepareAudio();
     const controller = new AbortController();
     const { signal } = controller;
     current.current = controller;
     setLoading(id);
+    setSpokenText(text);
     function finish(error = "") {
-      if (signal.aborted || current.current !== controller) return;
-      current.current = null;
-      setLoading("");
-      setPlaying("");
+      if (current.current !== controller || signal.aborted) return;
+      stop();
       setWarning(error);
     }
 
     try {
-      const result = await api.tts(text, characterId, signal);
+      const result = await api.tts(text, characterId, signal, {
+        session_id: sessionId,
+        action_context: actionContext,
+        mood,
+      });
       if (signal.aborted) return;
+      setDirection(result.voice_direction || "");
+      function started(analyser?: AnalyserNode) {
+        if (signal.aborted) return;
+        setLoading("");
+        setPlaying(id);
+        signal.addEventListener("abort", animateMeter(stage, text, analyser), { once: true });
+      }
       if (result.provider === "browser") {
         const synth = window.speechSynthesis;
         if (!synth || !window.SpeechSynthesisUtterance) {
@@ -56,39 +204,42 @@ function useVoice(characterId: string) {
         }
         const line = new SpeechSynthesisUtterance(text);
         const zh = synth.getVoices().filter((v) => /^zh[-_]CN/i.test(v.lang));
+        const female = ["char_shenqichi", "char_peijinxue", "char_eve"].includes(characterId);
+        const preferred = female
+          ? /Xiaoxiao|Xiaoyi|Ting-Ting|Tingting|Meijia|\bFemale\b/i
+          : /Yunxi|Yunjian|Kangkang|\bMale\b/i;
         line.lang = "zh-CN";
-        line.pitch = 0.87;
-        line.rate = 0.94;
-        line.voice = zh.find((v) => /Yunxi|Yunjian|Kangkang|\bMale\b/i.test(v.name)) ?? zh[0] ?? null;
-        line.onend = () => finish();
-        line.onerror = () => finish("无法朗读，请检查系统中文语音包。");
-        signal.addEventListener("abort", () => synth.cancel(), { once: true });
+        line.pitch = female ? 1.03 : 0.87;
+        line.rate = whisperCue.test(actionContext || "") ? 0.88 : 0.94;
+        line.voice = zh.find((v) => preferred.test(v.name)) ?? zh[0] ?? null;
+        const cancel = () => {
+          line.onstart = line.onend = line.onerror = null;
+          synth.cancel();
+        };
+        function complete(error?: string) {
+          signal.removeEventListener("abort", cancel);
+          finish(error);
+        }
+        line.onstart = () => started();
+        line.onend = () => complete();
+        line.onerror = () => complete("无法朗读，请检查系统中文语音包。");
+        signal.addEventListener("abort", cancel, { once: true });
         synth.speak(line);
+      } else if (result.audio_url) {
+        playRecording(result.audio_url, context, signal, started, finish);
       } else {
-        const audio = new Audio(result.audio_url);
-        audio.onended = () => finish();
-        audio.onerror = () => finish("音频加载失败，请重试。");
-        signal.addEventListener("abort", () => {
-          audio.pause();
-          audio.removeAttribute("src");
-          audio.load();
-        }, { once: true });
-        await audio.play();
-      }
-      if (current.current === controller) {
-        setLoading("");
-        setPlaying(id);
+        finish("音频加载失败，请重试。");
       }
     } catch (e) {
       if (!signal.aborted) finish(e instanceof DOMException ? "无法播放音频，请检查浏览器播放权限。" : reason(e));
     }
   }
-  return { playing, loading, speak, warning };
+  return { playing, loading, spokenText, direction, speak, stop, warning, registerStage };
 }
 
 export function parseProse(content: string) {
   return content
-    .split(/(⸻|\*[^*\n]+\*|"[^"\n]+"|“[^”\n]+”|\n+)/g)
+    .split(/(⸻|\*[^*\n]+\*|"[^"\n]+"|“[^”\n]+”|「[^」\n]+」|\n+)/g)
     .map((t) => t.trim())
     .filter(Boolean)
     .map((text) => {
@@ -97,16 +248,39 @@ export function parseProse(content: string) {
         return { type: "action", text: text.slice(1, -1) };
       if (
         text.length > 2 &&
-        ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("“") && text.endsWith("”")))
+        ((text.startsWith('"') && text.endsWith('"')) ||
+          (text.startsWith("“") && text.endsWith("”")) ||
+          (text.startsWith("「") && text.endsWith("」")))
       )
         return { type: "speech", text: text.slice(1, -1) };
       return { type: "plain", text };
     });
 }
+
+export function extractActionCue(blocks: ReturnType<typeof parseProse>, speechIndex: number): string {
+  const segments: string[] = [];
+  for (let i = speechIndex - 1; i >= 0; i--) {
+    const { type, text } = blocks[i];
+    if (type === "break") break;
+    if ((type === "action" || type === "plain") && text.trim()) {
+      segments.push(text);
+      break;
+    }
+  }
+  const next = blocks[speechIndex + 1];
+  // Leave the next line's setup to that line unless this one has no preceding beat.
+  const setsUpNextLine = blocks[speechIndex + 2]?.type === "speech";
+  if (next?.type === "action" && next.text.trim() && (!setsUpNextLine || !segments.length)) {
+    segments.push(next.text);
+  }
+  return segments.join(" ").replace(/\s+/g, " ").trim().slice(0, 240);
+}
+
 function Prose({ content, prefix, voice }: { content: string; prefix: string; voice: Voice }) {
+  const blocks = parseProse(content);
   return (
     <div className="prose">
-      {parseProse(content).map(({ type, text }, i) => {
+      {blocks.map(({ type, text }, i) => {
         const id = prefix + "-" + i;
         const playing = voice.playing === id;
         const loading = voice.loading === id;
@@ -116,21 +290,24 @@ function Prose({ content, prefix, voice }: { content: string; prefix: string; vo
               <Diamond size={12} />
             </div>
           );
-        if (type === "speech")
+        if (type === "speech") {
+          const cue = extractActionCue(blocks, i);
+          const stopTitle = voice.direction ? "停止朗读 · " + voice.direction : "停止朗读";
           return (
             <div className="spoken" key={i}>
               <button
                 className="wave"
-                title={loading ? "取消加载" : playing ? "停止朗读" : "朗读台词"}
+                title={loading ? "取消加载" : playing ? stopTitle : "朗读台词"}
                 aria-busy={loading}
                 aria-pressed={playing}
-                onClick={() => voice.speak(id, text)}
+                onClick={() => voice.speak(id, text, cue)}
               >
                 {loading ? <Loading /> : playing ? <Square size={13} fill="currentColor" /> : <AudioLines size={16} />}
               </button>
               “{text}”
             </div>
           );
+        }
         return (
           <p key={i} className={type}>
             {text}
@@ -229,14 +406,26 @@ function Assistant({ m, voice, busy, edit, pin, branch, rewind }: { m: Message; 
     </article>
   );
 }
-export function Story({
+type StoryProps = Actions & { session: Session; pending: string; partial: string; statusLabel: string };
+
+export function Story({ voice, ...props }: StoryProps & { voice?: Voice }) {
+  return voice ? <StoryStream {...props} voice={voice} /> : <StandaloneStory {...props} />;
+}
+
+function StandaloneStory(props: StoryProps) {
+  const s = props.session;
+  const voice = useVoice(s.character_id, s.id, s.current_mood);
+  return <StoryStream {...props} voice={voice} />;
+}
+
+function StoryStream({
   session: s,
   pending,
   partial,
   statusLabel,
+  voice,
   ...actions
-}: { session: Session; pending: string; partial: string; statusLabel: string } & Actions) {
-  const voice = useVoice(s.character_id);
+}: StoryProps & { voice: Voice }) {
   const area = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
   const scene = s.scene_play_mode;

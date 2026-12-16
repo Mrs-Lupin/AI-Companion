@@ -8,6 +8,7 @@ import sys
 import time
 from threading import Event
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
 from xml.etree import ElementTree
@@ -21,14 +22,14 @@ from PIL import Image, PngImagePlugin
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import auth, config, db
 from app.core import embedding_client, lorebook
-from app.core.llm_router import LLMRouter, SmartDramaFallback, resolve_channels
+from app.core.llm_router import LLMRouter, SmartDramaFallback, clean_model_output, resolve_channels
 from app.core.lorebook import scan_lorebook
 from app.core.prompt_engine import build_prompt, parse_choices, render
 from app.main import Game, app
 from app.seed_data import BUILTINS, LORE_ALTERNATIVES, PERSONAS
 from app.services import state_machine as state
 from app.services import wallet_service as wallet, safety_service as safety
-from app.services import memory_service, polaroid_service, proactive_service, tts_service, video_service
+from app.services import memory_service, polaroid_service, proactive_service, telemetry_service, tts_service, video_service
 
 LU, XIE, KAEL = "char_luchenzhou", "char_xielin", "char_kael"
 SHEN, PEI, EVE = "char_shenqichi", "char_peijinxue", "char_eve"
@@ -48,6 +49,7 @@ def isolated_settings(tmp_path, monkeypatch):
         for prefix in ("", "OPENAI_", "TIPSY_"):
             monkeypatch.delenv(prefix + field.upper(), raising=False)
     tts_service._audio_cache.cache_clear()
+    config.clear_network_probe_cache()
     # Simulate an unavailable optional service for chat-only mocks. MockTransport still works.
     async def offline(self, request):
         if request.url.path.endswith("/embeddings"):
@@ -924,6 +926,256 @@ def mock_gateway(monkeypatch, responder):
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=transport, **kw))
 
 
+INTRANET = "http://aigateway.prod.qima-inc.com/yz/v1"
+TAVERN = "https://deepseektavern.com/v1"
+
+
+def test_network_probe_scope_expiry_and_fast_paths(monkeypatch):
+    calls = []
+    now = 100.0
+
+    def connect(endpoint, timeout):
+        calls.append((endpoint, timeout))
+        if len(calls) == 1:
+            raise OSError("offline")
+        return nullcontext()
+
+    monkeypatch.setattr(config.socket, "create_connection", connect)
+    monkeypatch.setattr(config.time, "monotonic", lambda: now)
+    monkeypatch.setenv("TIPSY_NETWORK_MODE", "unknown")
+    monkeypatch.setenv("TIPSY_BASE_URL", INTRANET)
+    monkeypatch.setenv("TIPSY_API_KEY", "intra-key")
+    assert config.settings().network_mode == "auto" and config.settings().base_url == INTRANET
+    monkeypatch.setenv("TIPSY_PUBLIC_API_KEY", "pub-key")
+    for host in ("localhost", "127.0.0.1", "127.0.0.2", "[::1]", "example.com", "a.local.example.com"):
+        cfg = config.Settings(base_url="http://" + host, api_key="local", public_api_key="pub-key")
+        assert config.resolve_network_profile(cfg) == "intranet"
+    for host in ("ai.internal", "home.local", "test.corp", "ai.lan", "192.168.1.1", "[fd00::1]"):
+        assert config._is_intranet_url("https://" + host)
+    assert config.resolve_network_profile(config.Settings(base_url=INTRANET, public_api_key="pub-key")) == "public"
+    assert not calls
+    assert config.settings().base_url == TAVERN
+    now += 59
+    assert not config._intranet_reachable(INTRANET + "/other")
+    assert calls == [(("aigateway.prod.qima-inc.com", 80), 1.0)]
+    now += 1
+    assert config.settings().base_url == INTRANET
+    assert config._intranet_reachable(INTRANET)
+    assert len(calls) == 2
+    assert config._intranet_reachable("https://ai.internal")
+    assert config._intranet_reachable("https://ai.internal:444")
+    assert [endpoint[1] for endpoint, _ in calls] == [80, 80, 443, 444]
+    config.save_settings({"video_audio": False})
+    assert len(calls) == 5
+
+
+@pytest.mark.parametrize("deployment, override", [("public", "intranet"), ("intranet", "public")])
+def test_deployment_mode_overrides_only_saved_auto(monkeypatch, deployment, override):
+    monkeypatch.setenv("TIPSY_NETWORK_MODE", deployment)
+    monkeypatch.setattr(config, "_intranet_reachable", lambda url: pytest.fail("forced modes must skip probes"))
+    urls = {"public": TAVERN, "intranet": INTRANET}
+    saved = config.save_settings(dict(network_mode="auto", base_url=INTRANET,
+                                      api_key="intra-key", public_api_key="pub-key"))
+    assert saved["network_mode"] == saved["active_network_profile"] == deployment
+    assert config.settings().base_url == urls[deployment]
+    saved = config.save_settings({"network_mode": override})
+    assert saved["network_mode"] == saved["active_network_profile"] == override
+    assert config.settings().base_url == urls[override]
+
+
+def test_auto_gateway_preserves_stored_profiles(client, monkeypatch):
+    reachable = True
+    monkeypatch.setattr(config, "_intranet_reachable", lambda url: reachable)
+    alt = ("https://openrouter.ai/api/v1", "other-test", "x-ai/grok-4.7")
+    saved = post(client, "/api/settings", network_mode="auto", base_url=INTRANET, api_key="intra-key",
+                 rp_standard_model="deepseek-v4-pro", image_base_url=INTRANET + "beta",
+                 public_base_url=TAVERN, public_api_key="pub-key", public_rp_model="deepseek-tavern-v2-pro-low-pure",
+                 limitless_base_url=alt[0], limitless_api_key=alt[1], rp_limitless_model=alt[2])
+    assert saved["active_network_profile"] == "intranet"
+    assert resolve_channels(config.settings(), False) == [(INTRANET, "intra-key", "deepseek-v4-pro"), alt]
+    post(client, "/api/settings", video_audio=False)
+    reachable = False
+    cfg = config.settings()
+    assert resolve_channels(cfg, False) == [(TAVERN, "pub-key", "deepseek-tavern-v2-pro-low-pure"), alt]
+    assert resolve_channels(cfg, True) == [alt]
+    assert cfg.utility_fast_model == "deepseek-v4-flash" and cfg.embedding_model == cfg.image_base_url == ""
+    info = client.get("/api/settings").json()
+    assert info["active_network_profile"] == "public" and info["network_mode"] == "auto"
+    assert info["base_url"] == INTRANET and info["public_base_url"] == TAVERN
+    assert info["has_api_key"] and info["has_public_api_key"]
+    assert "intra-key" not in str(info) and "pub-key" not in str(info)
+    post(client, "/api/settings", base_url=info["base_url"], video_audio=True)
+    assert config.raw_settings().api_key == "intra-key" and config.raw_settings().public_api_key == "pub-key"
+    monkeypatch.setattr(config, "_intranet_reachable", lambda url: pytest.fail("forced modes must skip probes"))
+    assert post(client, "/api/settings", network_mode="intranet")["active_network_profile"] == "intranet"
+    assert config.settings().base_url == INTRANET
+    assert post(client, "/api/settings", network_mode="public")["active_network_profile"] == "public"
+    assert config.settings().base_url == TAVERN
+
+
+def test_public_switch_does_not_forward_shared_gateway_keys(client):
+    post(client, "/api/settings", network_mode="public", base_url=INTRANET, api_key="intra-key",
+         public_api_key="pub-key", limitless_api_key="shared-test", rp_limitless_model="alternate",
+         image_base_url=INTRANET + "beta", image_api_key="image-test", image_model="gemini-test")
+    cfg = config.settings()
+    assert resolve_channels(cfg, True) == [(TAVERN, "pub-key", "alternate")]
+    assert not polaroid_service.image_key(cfg)
+    post(client, "/api/settings", network_mode="intranet")
+    assert resolve_channels(config.settings(), True) == [(INTRANET, "shared-test", "alternate")]
+    assert polaroid_service.image_key(config.settings()) == "image-test"
+
+
+def test_public_credentials_and_channel_tests(client, player, monkeypatch):
+    saved = post(client, "/api/settings", network_mode="public", base_url=INTRANET, api_key="intra-key",
+                 public_api_key="public-test-1234", rp_standard_model="inside")
+    assert saved["masked_public_api_key"] == "****1234" and "public-test" not in str(saved)
+    assert player.get("/api/settings").json()["masked_public_api_key"] == ""
+    assert config.SETTINGS_PATH.stat().st_mode & 0o777 == 0o600
+    assert telemetry_service.scrub("public-test-1234", config.raw_settings()) == "****"
+    for invalid in ({"network_mode": "other"}, {"public_base_url": "file:///tmp"},
+                    {"public_base_url": "https://host.invalid:bad/v1"}):
+        assert client.post("/api/settings", json=invalid).status_code == 422
+    calls = []
+
+    def provider(request):
+        calls.append((str(request.url), request.headers["authorization"], json.loads(request.content)["model"]))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "<think>private</think><content>ok</content>"}}]})
+
+    mock_gateway(monkeypatch, provider)
+    url = "/api/settings/test"
+    assert post(client, url, target="public", public_api_key="****1234")["preview"] == "ok"
+    assert post(client, url, target="primary")["ok"]
+    assert not post(client, url, target="public", clear_public_api_key=True)["ok"]
+    assert not post(client, url, target="public", public_base_url=INTRANET)["ok"]
+    assert calls == [(TAVERN + "/chat/completions", "Bearer public-test-1234", saved["public_rp_model"]),
+                     (INTRANET + "/chat/completions", "Bearer intra-key", "inside")]
+    assert client.get("/api/settings").json() == saved
+    changed = post(client, "/api/settings", public_base_url=TAVERN + "/new", public_api_key="****1234")
+    assert not changed["has_public_api_key"] and changed["has_api_key"] and not config.settings().api_key
+    post(client, "/api/settings", public_api_key="pub-key")
+    assert not post(client, "/api/settings", clear_public_api_key=True)["has_public_api_key"]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("intro", ["", "*门外的脚步声渐渐远去，窗边的影子晃了晃，墙上的时钟刚刚走过午夜。*\n"])
+def test_tavern_rp_and_json(client, monkeypatch, stream, intro):
+    post(client, "/api/settings", network_mode="public", api_key="intra-key", base_url=INTRANET,
+         public_api_key="pub-key")
+    prose = intro + "*他低笑一声。*\n「今晚不准走。」"
+    raw = "<think>推理过程</think>\n<content>\n" + prose + "\n</content>"
+    expected = intro + '*他低笑一声。*\n"今晚不准走。"'
+
+    def provider(request):
+        assert str(request.url) == TAVERN + "/chat/completions"
+        assert request.headers["authorization"] == "Bearer pub-key"
+        data = json.loads(request.content)
+        if "response_format" in data:
+            assert data["model"] == "deepseek-v4-flash"
+            content = ' <THINK>hidden</THINK>\n<Content>```json\n{"content":"晚安"}\n```</Content>'
+            return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+        assert data["model"] == "deepseek-tavern-v2-pro-low-pure"
+        if data["stream"]:
+            frames = "".join("data: " + json.dumps({"choices": [{"delta": {"content": ch}}]}) + "\n\n"
+                             for ch in raw)
+            return httpx.Response(200, text=frames + "data: [DONE]\n\n")
+        return httpx.Response(200, json={"choices": [{"message": {"content": raw}}]})
+
+    mock_gateway(monkeypatch, provider)
+    assert asyncio.run(LLMRouter(config.settings()).json_completion("日记", {})) == {"content": "晚安"}
+    s = start(client)
+    res = client.post(path(s) + "/messages", json={"content": "你好", "stream": stream})
+    if stream:
+        events = read_sse(res)
+        assert events[-1][0] == "done"
+        chunks = [data["content"] for kind, data in events if kind == "chunk"]
+        assert "".join(chunks) in (prose, expected)
+        if intro:
+            assert len(chunks) > 1
+        result = events[-1][1]
+    else:
+        result = res.json()
+    assert state.active(result["assistant_message"])["content"] == expected
+    assert state.active(client.get(path(s)).json()["messages"][-1])["content"] == expected
+
+
+def test_tavern_partial_wrappers_and_truncated_reasoning(monkeypatch):
+    for prefix in ("<", "<thi", "<THINK>private", "<think>private</think>\n<con"):
+        assert clean_model_output(prefix, streaming=True) == ("", True)
+    assert clean_model_output("<think>没有闭合") == ("没有闭合", False)
+    assert clean_model_output("<content>台词</content>", streaming=True) == ("台词", False)
+
+    async def tokens(*args, **kwargs):
+        yield "<think>"
+        yield "private" * 15
+
+    monkeypatch.setattr(LLMRouter, "_tokens", tokens)
+
+    async def check():
+        router = LLMRouter(config.Settings(api_key="test"))
+        with pytest.raises(HTTPException) as exc:
+            async for chunk in router.generate([], "", [], stream=True):
+                pytest.fail("truncated reasoning was streamed")
+        assert exc.value.status_code == 502 and not router.content
+
+    asyncio.run(check())
+
+
+def test_tavern_tts_expressive_and_cached(client, player, monkeypatch):
+    post(client, "/api/settings", network_mode="public", api_key="intra-key", base_url=INTRANET,
+         public_api_key="pub-key")
+    calls = []
+    audio = b"ID3mock"
+
+    def provider(request):
+        assert str(request.url) == TAVERN + "/audio/speech"
+        assert request.headers["authorization"] == "Bearer pub-key"
+        calls.append(json.loads(request.content))
+        return httpx.Response(200, content=audio)
+
+    mock_gateway(monkeypatch, provider)
+    line = dict(character_id=LU, text="过来。")
+    whisper = post(player, "/api/tts", **line, action_context="他压低嗓音耳语")
+    angry = post(player, "/api/tts", **line, action_context="他拍案厉声质问")
+    before = balance(player)["credits"]
+    assert post(player, "/api/tts", **line, action_context="他压低嗓音耳语") == whisper
+    assert balance(player)["credits"] == before
+    assert len(calls) == 2 and whisper["voice_direction"] != angry["voice_direction"]
+    assert [c["emotion"] for c in calls] == ["calm", "angry"]
+    assert [c["speed"] for c in calls] == [0.88, 0.98]
+    for body, response in zip(calls, (whisper, angry)):
+        assert body["model"] == response["provider"] == "tavern-speech-2.8-turbo"
+        assert body["voice"] == "male-qn-badao-jingpin" and body["input"] == "过来。"
+        assert body["response_format"] == "mp3"
+        assert response["audio_url"] == "data:audio/mpeg;base64," + base64.b64encode(audio).decode("ascii")
+    with db.connect() as conn:
+        rows = conn.execute("SELECT model, status FROM telemetry_events WHERE kind='tts' ORDER BY rowid")
+        assert [tuple(row) for row in rows] == [(tts_service.TAVERN_MODEL, s) for s in ("ok", "ok", "cache_hit")]
+    for cid in (XIE, KAEL, SHEN, PEI, EVE):
+        post(client, "/api/tts", character_id=cid, text="晚安。")
+        assert calls[-1]["voice"] == tts_service.TAVERN_SPEAKERS[cid]
+
+
+def test_tavern_tts_validation_and_custom_voices(monkeypatch):
+    cfg = config.Settings(base_url="https://speech.deepseektavern.com/v1/", api_key="test")
+    assert tts_service._tts_backend(config.Settings(base_url="https://notdeepseektavern.com", api_key="test")) == "offline"
+    voices = []
+    responses = iter([b"", b'{"error":true}', b"ID3" + bytes(8_000_000), b"\xff\xfb", b"ID3"])
+
+    def provider(request):
+        voices.append(json.loads(request.content)["voice"])
+        return httpx.Response(200, content=next(responses))
+
+    mock_gateway(monkeypatch, provider)
+    female = {"id": "custom", "tags": ["女性"]}
+    for _ in range(3):
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(tts_service.synthesize(cfg, female, "你好"))
+        assert exc.value.status_code == 502
+    asyncio.run(tts_service.synthesize(cfg, female, "你好"))
+    asyncio.run(tts_service.synthesize(cfg, {"id": "other"}, "你好"))
+    assert voices[-2:] == ["female-yujie-jingpin", "male-qn-jingying-jingpin"]
+
+
 def test_gateway_reasoning_and_session_header(client, monkeypatch):
     post(client, "/api/settings", api_key="test", base_url=GATEWAY + "/v1",
          rp_standard_model="deepseek-v4-pro", utility_fast_model="DeepSeek-V4.1-flash-1214")
@@ -957,6 +1209,7 @@ def test_gateway_reasoning_and_session_header(client, monkeypatch):
 
 def test_gateway_tts_speakers_cache_and_offline(client, monkeypatch):
     calls = []
+    directions = []
 
     def provider(request):
         assert str(request.url) == GATEWAY + "/api/v3/tts/unidirectional"
@@ -965,7 +1218,13 @@ def test_gateway_tts_speakers_cache_and_offline(client, monkeypatch):
         body = json.loads(request.content)
         assert body["model"] == "doubao-seed-tts-2.0"
         params = body["req_params"]
-        assert params["audio_params"] == {"format": "mp3", "sample_rate": 24000}
+        audio = params["audio_params"]
+        assert audio["format"] == "mp3" and audio["sample_rate"] == 24000
+        assert isinstance(audio["speech_rate"], int) and isinstance(audio["loudness_rate"], int)
+        instructions = json.loads(params["additions"])["context_texts"]
+        assert isinstance(instructions, list) and len(instructions) == 1
+        assert isinstance(instructions[0], str) and "切忌播音朗读腔" in instructions[0]
+        directions.append(instructions[0])
         calls.append((params["speaker"], params["text"]))
         return httpx.Response(200, json={"success": True, "code": 200,
                                          "data": {"audioUrl": f"https://audio.invalid/{len(calls)}.mp3"}})
@@ -974,7 +1233,7 @@ def test_gateway_tts_speakers_cache_and_offline(client, monkeypatch):
         return post(client, "/api/tts", character_id=cid, text=text)
 
     mock_gateway(monkeypatch, provider)
-    offline = {"provider": "browser", "audio_url": None}
+    offline = {"provider": "browser", "audio_url": None, "voice_direction": None}
     post(client, "/api/settings", api_key="other", base_url="https://other.invalid/v1")
     assert speak(LU) == offline
     post(client, "/api/settings", base_url=GATEWAY + "/v1")
@@ -982,7 +1241,8 @@ def test_gateway_tts_speakers_cache_and_offline(client, monkeypatch):
     post(client, "/api/settings", api_key="test")
     for i, (cid, speaker) in enumerate([(LU, "m191"), (XIE, "taocheng"), (KAEL, "liufei")], 1):
         result = speak(cid, ' *“再见”* ')
-        assert result == {"provider": "doubao-seed-tts-2.0", "audio_url": f"https://audio.invalid/{i}.mp3"}
+        assert result == {"provider": "doubao-seed-tts-2.0", "audio_url": f"https://audio.invalid/{i}.mp3",
+                          "voice_direction": directions[-1]}
         assert speak(cid) == result
         assert calls[-1] == (f"zh_male_{speaker}_uranus_bigtts", "再见")
     with db.connect() as conn:
@@ -990,8 +1250,9 @@ def test_gateway_tts_speakers_cache_and_offline(client, monkeypatch):
             ["offline"] * 2 + ["ok", "cache_hit"] * 3)
 
     for cid, speaker in FEMALE_SPEAKERS.items():
-        speak(cid)
+        assert speak(cid)["voice_direction"] == directions[-1]
         assert calls[-1] == (speaker, "再见")
+    assert len(set(directions)) == len(BUILTINS)
     for fields, speaker in [({"tags": ["女性"]}, "zh_female_vv_uranus_bigtts"),
                             ({"description": "She is a doctor."}, "zh_female_vv_uranus_bigtts"),
                             ({"description": "医生"}, "zh_male_dayi_saturn_bigtts")]:
@@ -1002,6 +1263,89 @@ def test_gateway_tts_speakers_cache_and_offline(client, monkeypatch):
     assert len(calls) == len(BUILTINS) + 2  # Both female cards share the same speaker and normalized line.
     post(client, "/api/settings", clear_api_key=True)
     assert speak(LU) == offline
+
+
+def test_tts_normalization_and_acting_cues():
+    assert tts_service.prepare_spoken_text(' *“  等等\n  我....--- ”* ') == "等等 我……——"
+    with pytest.raises(HTTPException) as exc:
+        tts_service.prepare_spoken_text(' *“ ”* ')
+    assert exc.value.status_code == 422 and exc.value.detail == "请输入要朗读的台词。"
+
+    def direct(text="好", **kwargs):
+        return tts_service.build_acting_direction({"id": LU}, text, **kwargs)
+
+    neutral, rate, loud = direct()
+    assert "磁性克制" in neutral and (rate, loud) == (-6, -3)
+    assert direct(action_context=" ** ", mood="平静") == (neutral, rate, loud)
+    assert direct(mood="眼眶红了")[1:] == (-11, -7)
+    assert direct(mood="很温柔") == direct(mood="叹了口气")
+    assert direct(mood="温柔")[1:] == (-10, -6)
+    assert direct("快！", mood="警报")[1:] == (2, 1)
+    assert direct(action_context="轻声冷笑", mood="警报")[1:] == (-12, -9)
+    direction, rate, loud = direct("好？", action_context="*他  转身*，", mood="突然哽咽", stage=1)
+    assert "贴合动作神态「他 转身」" in direction and "隐忍颤意" in direction
+    assert "微妙动摇" in direction and "尾音自然微扬" in direction and "突然哽咽" not in direction
+    assert (rate, loud) == (-12, -7)
+    assert "尾音自然微扬" not in direct("好" * 28 + "?")[0]
+    long_beat = direct("好……", action_context="轻" * 50, stage=2)[0]
+    assert "「" + "轻" * 42 + "」" in long_beat and len(long_beat) <= 180
+
+
+def test_expressive_tts_acting_director_and_context_caching(client, player, monkeypatch):
+    calls = []
+
+    def provider(request):
+        calls.append(json.loads(request.content)["req_params"])
+        return httpx.Response(200, json={"success": True, "data": {"audioUrl": f"https://audio.invalid/{len(calls)}.mp3"}})
+
+    mock_gateway(monkeypatch, provider)
+    post(client, "/api/settings", api_key="test", base_url=GATEWAY)
+    line = dict(character_id=LU, text="过来。")
+    whisper = post(client, "/api/tts", **line, action_context="他俯身贴近你的耳廓，呼吸灼热沙哑，压低嗓音耳语")
+    confront = post(client, "/api/tts", **line, action_context="他冷笑一声，眼神寒光凛冽地拍案厉声质问!")
+    assert len(calls) == 2 and whisper["voice_direction"] != confront["voice_direction"]
+    assert "克制低语" in whisper["voice_direction"] and "冷冽锋利" in confront["voice_direction"]
+    for field in ("speech_rate", "loudness_rate"):
+        assert calls[0]["audio_params"][field] < calls[1]["audio_params"][field]
+
+    post(client, "/api/tts", character_id=LU, text="还是说...你特意来听--今晚？")
+    assert calls[-1]["text"] == "还是说……你特意来听——今晚？"
+    assert calls[-1]["audio_params"]["speech_rate"] == -8
+    pause = json.loads(calls[-1]["additions"])["context_texts"][0]
+    assert "停顿处留出自然呼吸气口" in pause and "尾音自然微扬" not in pause
+
+    sid = start(player, SHEN)["id"]
+    line = dict(character_id=SHEN, session_id=sid, text="过来。",
+                action_context="沈栖迟晃了晃红酒杯，漫不经心地轻笑了一声")
+    before = balance(player)
+    price = before["pricing"]["tts"]
+    count = len(calls)
+    first = post(player, "/api/tts", **line)
+    assert "初遇的疏离" in first["voice_direction"] and "暧昧试探感" in first["voice_direction"]
+    assert len(calls) == count + 1 and balance(player)["credits"] == before["credits"] - price
+    initial = calls[-1]["audio_params"]
+    with db.connect(write=True) as conn:
+        conn.execute("UPDATE sessions SET current_mood='压低嗓音耳语' WHERE id=?", (sid,))
+    assert post(player, "/api/tts", **line) == first
+    assert len(calls) == count + 1 and balance(player)["credits"] == before["credits"] - price
+    with db.connect(write=True) as conn:
+        events = conn.execute("SELECT status FROM telemetry_events WHERE kind='tts' AND session_id=? ORDER BY rowid",
+                              (sid,))
+        assert [event[0] for event in events] == ["ok", "cache_hit"]
+        conn.execute("UPDATE sessions SET affection=85 WHERE id=?", (sid,))
+    intimate = post(player, "/api/tts", **line)
+    assert "卸下心防" in intimate["voice_direction"] and intimate["audio_url"] != first["audio_url"]
+    assert len(calls) == count + 2 and balance(player)["credits"] == before["credits"] - 2 * price
+    for field in ("speech_rate", "loudness_rate"):
+        assert calls[-1]["audio_params"][field] < initial[field]
+
+    # Without an action, fall back to the session mood unless explicitly overridden.
+    line["action_context"] = ""
+    fallback = post(player, "/api/tts", **line, mood=" ")
+    assert "克制低语" in fallback["voice_direction"]
+    assert post(player, "/api/tts", **line, mood="轻声") == fallback
+    assert "冷冽锋利" in post(player, "/api/tts", **line, mood="冷笑")["voice_direction"]
+    assert len(calls) == count + 4
 
 
 def test_tts_errors_are_not_cached(client, monkeypatch):
@@ -2728,6 +3072,8 @@ def test_safety_across_all_custom_inputs(client, player):
     text = "我真的想结束自己的生命"
     for url, payload in [
         ("/api/characters/compile", dict(hook=text)), ("/api/tts", dict(character_id=LU, text=text)),
+        ("/api/tts", dict(character_id=LU, text="再见", action_context=text)),
+        ("/api/tts", dict(character_id=LU, text="再见", action_context="轻声", mood=text)),
         (path(s) + "/what-if", dict(premise=text)), (path(s) + "/proactive-check", dict(reason_hint=text)),
         (path(s) + "/polaroid", dict(custom_note=text)), (path(s) + "/video", dict(custom_note=text)),
     ]:

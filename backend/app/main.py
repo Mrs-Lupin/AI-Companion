@@ -199,18 +199,26 @@ def health():
 
 @app.post("/api/tts")
 async def tts(body: schemas.TTSRequest, user: CurrentUser) -> schemas.TTSResponse:
+    stage = None
+    mood = body.mood
     with db.connect() as conn:
         character = accessible_character(conn, body.character_id, user)
-        if body.session_id and owned_session(conn, body.session_id, user)["character_id"] != body.character_id:
-            raise HTTPException(422, "角色与会话不匹配")
+        if body.session_id:
+            s = owned_session(conn, body.session_id, user)
+            if s["character_id"] != body.character_id:
+                raise HTTPException(422, "角色与会话不匹配")
+            stage = state.current_stage(s, db.lores(conn, character["id"]))
+            mood = mood or s.get("current_mood")
     cfg = config.settings()
-    safety.enforce_hard_safety(body.text, cfg=cfg, user_id=user["id"], session_id=body.session_id,
-                               character_id=character["id"])
-    live = not is_cached_or_offline(cfg, character, body.text)
+    safety.enforce_hard_safety(body.text, body.action_context, body.mood, cfg=cfg, user_id=user["id"],
+                               session_id=body.session_id, character_id=character["id"])
+    context = dict(action_context=body.action_context, mood=mood, stage=stage)
+    live = not is_cached_or_offline(cfg, character, body.text, **context)
     if live:
         limit(user, "tts_user", 30)
     with wallet.charge(user, "tts", live_provider=live, note=f"语音朗读 · {character['name']}") as receipt:
-        result = await synthesize(cfg, character, body.text, user_id=user["id"], session_id=body.session_id)
+        result = await synthesize(cfg, character, body.text, user_id=user["id"], session_id=body.session_id,
+                                  **context)
         if result.provider == "browser":
             wallet.refund_receipt(receipt, "语音合成未生效自动退回")
         return result
@@ -218,12 +226,12 @@ async def tts(body: schemas.TTSRequest, user: CurrentUser) -> schemas.TTSRespons
 
 @app.get("/api/settings")
 def get_settings(user: OptionalUser) -> schemas.PublicSettings:
-    return config.settings().public(is_admin=bool(user and user["role"] == "admin"))
+    return config.raw_settings().public(is_admin=bool(user and user["role"] == "admin"))
 
 
 def check_image_destination(changes):
     """Changing one endpoint must not silently forward the other endpoint's saved key."""
-    saved = config.settings()
+    saved = config.raw_settings()
     proposed = replace(saved, **changes)
     root = gemini_root(proposed)
     if not root:
@@ -244,8 +252,9 @@ def check_image_destination(changes):
 
 
 def settings_changes(body):
-    changes = body.model_dump(exclude_none=True, exclude={"clear_api_key", "clear_limitless_api_key", "target"})
-    for prefix in ("", "limitless_"):
+    changes = body.model_dump(exclude_none=True, exclude={
+        "clear_api_key", "clear_public_api_key", "clear_limitless_api_key", "target"})
+    for prefix in ("", "public_", "limitless_"):
         key = prefix + "api_key"
         if getattr(body, "clear_" + key):
             changes[key] = ""
@@ -263,11 +272,14 @@ def post_settings(body: schemas.SettingsPatch) -> schemas.PublicSettings:
 
 @app.post("/api/settings/test", dependencies=[Depends(auth.require_admin)])
 async def test_settings(body: schemas.SettingsTestRequest) -> schemas.SettingsTestResponse:
-    saved = config.settings()
+    saved = config.raw_settings()
     proposed = replace(saved, **config.scoped_credentials(saved, settings_changes(body), testing=True))
     base_url = proposed.base_url.strip()
     model, key = proposed.rp_standard_model, proposed.api_key
-    if body.target == "limitless":
+    if body.target == "public":
+        base_url = proposed.public_base_url.strip()
+        model, key = proposed.public_rp_model, proposed.public_api_key
+    elif body.target == "limitless":
         base_url = proposed.limitless_base_url.strip() or base_url
         model = proposed.rp_limitless_model
         same = base_url.rstrip("/") == proposed.base_url.strip().rstrip("/")

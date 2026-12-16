@@ -1,14 +1,58 @@
 """Local runtime settings. Never serialize the private configuration into responses."""
+import ipaddress
 import json
 import os
+import socket
 import tempfile
-from dataclasses import asdict, dataclass
+import time
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from threading import Lock
+from typing import Literal
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data"
 _lock = Lock()
+_NETWORK_MODES = ("auto", "intranet", "public")
+_INTRANET_SUFFIXES = (".qima-inc.com", ".internal", ".local", ".corp", ".lan")
+_probe_cache: dict[tuple[str, int], tuple[float, bool]] = {}
+_probe_lock = Lock()
+
+
+def _is_intranet_url(url: str) -> bool:
+    host = (urlsplit(url.strip()).hostname or "").lower()
+    if not host or host in {"localhost", "127.0.0.1", "::1"}:
+        return False
+    if host.endswith(_INTRANET_SUFFIXES):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return address.is_private and not address.is_loopback
+
+
+def clear_network_probe_cache():
+    with _probe_lock:
+        _probe_cache.clear()
+
+
+def _intranet_reachable(url: str) -> bool:
+    parts = urlsplit(url.strip())
+    endpoint = (parts.hostname or "", parts.port or (443 if parts.scheme == "https" else 80))
+    with _probe_lock:
+        now = time.monotonic()
+        cached = _probe_cache.get(endpoint)
+        if cached and cached[0] > now:
+            return cached[1]
+        try:
+            with socket.create_connection(endpoint, timeout=1.0):
+                ok = True
+        except OSError:
+            ok = False
+        _probe_cache[endpoint] = (now + 60.0, ok)
+        return ok
 
 
 def _env():
@@ -37,6 +81,11 @@ def uploads_dir() -> Path:
 class Settings:
     api_key: str = ""
     base_url: str = "https://api.openai.com/v1"
+    network_mode: str = "auto"
+    public_api_key: str = ""
+    public_base_url: str = "https://deepseektavern.com/v1"
+    public_rp_model: str = "deepseek-tavern-v2-pro-low-pure"
+    public_utility_model: str = "deepseek-v4-flash"
     rp_standard_model: str = "gpt-4o-mini"
     rp_limitless_model: str = "gpt-4o"
     limitless_api_key: str = ""
@@ -62,11 +111,13 @@ class Settings:
 
     def public(self, *, is_admin: bool = True):
         result = asdict(self)
+        result["network_mode"] = self.network_mode if self.network_mode in _NETWORK_MODES else "auto"
+        result["active_network_profile"] = resolve_network_profile(self)
         result["smtp_configured"] = self.smtp_configured
         if not is_admin:
             for field in ("smtp_host", "smtp_user", "smtp_from"):
                 result[field] = ""
-        for key in ("api_key", "limitless_api_key", "image_api_key", "smtp_password"):
+        for key in ("api_key", "public_api_key", "limitless_api_key", "image_api_key", "smtp_password"):
             value = result.pop(key)
             result["has_" + key] = bool(value)
             result["masked_" + key] = ("****" + (value[-4:] if len(value) > 8 else "")) if is_admin and value else ""
@@ -79,23 +130,61 @@ def _runtime():
     return {}
 
 
-def settings():
+def resolve_network_profile(s: Settings) -> Literal["intranet", "public"]:
+    if s.network_mode in ("public", "intranet"):
+        return s.network_mode
+    if not (s.public_api_key and s.public_base_url.strip()):
+        return "intranet"
+    if not s.api_key or (_is_intranet_url(s.base_url) and not _intranet_reachable(s.base_url)):
+        return "public"
+    return "intranet"
+
+
+def raw_settings() -> Settings:
     env = _env()
     values = asdict(Settings())
     for name, default in values.items():
         key = name.upper()
         values[name] = env.get("TIPSY_" + key) or env.get(key) or env.get("OPENAI_" + key) or default
-    values.update(_runtime())
+    stored = _runtime()
+    values.update(stored)
+    if stored.get("network_mode", "auto") == "auto" and env.get("TIPSY_NETWORK_MODE") in ("public", "intranet"):
+        values["network_mode"] = env["TIPSY_NETWORK_MODE"]
+    if values["network_mode"] not in _NETWORK_MODES:
+        values["network_mode"] = "auto"
     values["smtp_port"] = int(values["smtp_port"])
     if isinstance(values["video_audio"], str):
         values["video_audio"] = values["video_audio"].strip().lower() in {"true", "1", "yes", "on"}
     return Settings(**values)
 
 
+def settings() -> Settings:
+    s = raw_settings()
+    public_url = s.public_base_url.strip()
+    if resolve_network_profile(s) == "public" and public_url:
+        # A key scoped to the old primary must not follow a change of gateway.
+        primary_changed = public_url.rstrip("/") != s.base_url.strip().rstrip("/")
+        shared_limitless = primary_changed and not s.limitless_base_url.strip()
+        shared_image = "/yz" in s.image_base_url or (
+            primary_changed and ("/yz" in s.base_url or "/yz" in public_url or s.image_model.startswith("gemini-")))
+        return replace(
+            s,
+            base_url=public_url,
+            api_key=s.public_api_key,
+            limitless_api_key="" if shared_limitless else s.limitless_api_key,
+            image_api_key="" if shared_image else s.image_api_key,
+            rp_standard_model=s.public_rp_model.strip() or s.rp_standard_model,
+            utility_fast_model=s.public_utility_model.strip() or s.utility_fast_model,
+            embedding_model="" if "/yz" in s.base_url else s.embedding_model,
+            image_base_url="" if "/yz" in s.image_base_url else s.image_base_url,
+        )
+    return s
+
+
 def scoped_credentials(current, changes, *, testing=False):
     """Apply the same endpoint boundaries to temporary tests and persisted keys."""
     changes = changes.copy()
-    for prefix in ("", "limitless_", "image_"):
+    for prefix in ("", "public_", "limitless_", "image_"):
         url, key = prefix + "base_url", prefix + "api_key"
         if changes.get(key, "").startswith("****"):
             changes.pop(key)
@@ -117,10 +206,12 @@ def scoped_credentials(current, changes, *, testing=False):
 def save_settings(changes):
     with _lock:
         stored = _runtime()
-        stored.update(scoped_credentials(settings(), changes))
+        stored.update(scoped_credentials(raw_settings(), changes))
         SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=SETTINGS_PATH.parent,
                                          prefix=SETTINGS_PATH.name, delete=False) as f:
             json.dump(stored, f, ensure_ascii=False, indent=2)
         os.replace(f.name, SETTINGS_PATH)
-        return settings().public()
+        os.chmod(SETTINGS_PATH, 0o600)
+        clear_network_probe_cache()
+        return raw_settings().public()
