@@ -231,6 +231,7 @@ def _migrate(conn):
         for name, definition in additions.items():
             if name not in columns:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+    conn.execute("UPDATE sessions SET scene_play_mode=0 WHERE scene_play_mode IS NOT 0")
     conn.execute("UPDATE sessions SET scene_index=0 WHERE scene_index IS NULL")
     conn.execute("UPDATE sessions SET scene_turn_count=0 WHERE scene_turn_count IS NULL")
     conn.execute("UPDATE users SET credits=80 WHERE credits IS NULL")

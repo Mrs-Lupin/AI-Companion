@@ -8,7 +8,7 @@ import {
   Volume2,
   VolumeX,
   ArrowLeft,
-  Clapperboard,
+  MapPin,
   GitBranch,
   BookHeart,
   Infinity as InfinityIcon,
@@ -237,10 +237,9 @@ function Player({
   const lock = useRef(false);
   const controller = useRef<AbortController | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const scene = s.scene_play_mode;
   const voice = useVoice(s.character_id, s.id, s.current_mood);
   const desktop = useSyncExternalStore(watchDesktop, () => window.matchMedia(desktopQuery).matches, () => true);
-  const leftStageVisible = desktop && !scene && !collapsed;
+  const leftStageVisible = desktop && !collapsed;
   const modalOpen = Boolean(panel || wallet.dialogs || rewindTarget || upgradePrompt);
   const photoVideo = panel === "photo" ? safeImage(photo?.video_url || "") : undefined;
   const photoFrame = usePhotoVideo(photoVideo, Boolean(wallet.dialogs));
@@ -520,9 +519,6 @@ function Player({
     setPartial("");
     setStatusLabel("");
   }
-  function toggleLayout() {
-    void run(() => update({ scene_play_mode: !scene }));
-  }
   async function send(text: string) {
     let stopped = false;
     const ok = await run(async () => {
@@ -696,7 +692,7 @@ function Player({
         parallax(2 * e.clientX / window.innerWidth - 1, 2 * e.clientY / window.innerHeight - 1);
       }}
       onPointerLeave={() => parallax()}
-      className={"stage" + (scene ? " scene" : "") + (collapsed ? " collapsed" : "")}
+      className={"stage" + (collapsed ? " collapsed" : "")}
       style={{ background: c.scene_bg_css }}
     >
       {backdrop && <Picture src={backdrop} className="backdrop" alt="" />}
@@ -721,9 +717,18 @@ function Player({
             <Portrait character={c} />
             <span className="identity-text">
               <span className="truncate">{c.name}</span>
-              <small className="nav-location truncate" title={s.current_location}>📍 {s.current_location}</small>
+              <small className="nav-location" title={s.current_location}>
+                <MapPin size={12} className="shrink-0" />
+                <span className="truncate">{s.current_location}</span>
+              </small>
             </span>
           </button>
+          {desktop && collapsed && (
+            <button type="button" title="显示舞台" className="reveal" onClick={() => setCollapsed(false)}>
+              <PanelLeftOpen size={15} />
+              <span>显示舞台</span>
+            </button>
+          )}
           <div className="ml-auto flex shrink-0 items-center gap-2">
             {wallet.badge}
             <button
@@ -761,9 +766,6 @@ function Player({
                     <GitBranch /> 切换故事线
                     <small className="ml-auto">{s.parent_session_id ? "平行分支" : "主线"}</small>
                   </button>
-                  <button disabled={busy} onClick={toggleLayout}>
-                    <Clapperboard /> {scene ? "切换标准剧场布局" : "切换全屏沉浸模式"}
-                  </button>
                   {videoBg && (
                     <>
                       <button aria-pressed={!videoMuted} onClick={toggleAudio}>
@@ -789,49 +791,22 @@ function Player({
           </div>
         </header>
         <div className="stage-body">
-          {desktop && !scene &&
-            (collapsed ? (
-              <button title="显示舞台" className="reveal" onClick={() => setCollapsed(false)}>
-                <PanelLeftOpen />
-                显示舞台
-              </button>
-            ) : (
-              <aside className="glass">
-                <Dossier
-                  {...dossier}
-                  hide={() => setCollapsed(true)}
-                  voice={voice}
-                  modalOpen={modalOpen}
-                  audible={!videoMuted}
-                  toggleAudible={toggleAudio}
-                  videoEnabled={!photoVideo}
-                />
-              </aside>
-            ))}
-          {scene && (
-            <button
-              type="button"
-              className="scene-actor"
-              title="查看角色档案与故事书"
-              onClick={() => show("profile")}
-            >
-              <div className="scene-portrait-wrap">
-                <Portrait character={c} className="scene-portrait" />
-              </div>
-              <div className="scene-hud">
-                <strong>{c.name}</strong>
-                <span>{s.stage_label || s.current_mood || "剧情演绎中"}</span>
-                <span><Heart size={12} /> {s.affection ?? 0}</span>
-                {totalLores > 0 && (
-                  <span><KeyRound size={12} /> {unlockedLores}/{totalLores}</span>
-                )}
-              </div>
-            </button>
+          {leftStageVisible && (
+            <aside className="glass">
+              <Dossier
+                {...dossier}
+                hide={() => setCollapsed(true)}
+                voice={voice}
+                modalOpen={modalOpen}
+                audible={!videoMuted}
+                toggleAudible={toggleAudio}
+                videoEnabled={!photoVideo}
+              />
+            </aside>
           )}
           <section className="chat glass">
             <p className="compliance">虚构剧情 · 所有角色均设定为 18 周岁以上成年人</p>
             <Story
-              key={String(scene)}
               voice={voice}
               session={s}
               pending={pending}
@@ -859,7 +834,6 @@ function Player({
               send={send}
               stop={stop}
               open={open}
-              toggle={toggleLayout}
               inspire={requestIdeas}
             />
           </section>

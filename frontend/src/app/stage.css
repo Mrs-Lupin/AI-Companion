@@ -69,7 +69,6 @@
 }
 .stage-nav button,
 .stage-nav a,
-.reveal,
 .jump {
   flex-shrink: 0;
   border: 1px solid #ffffff30;
@@ -102,6 +101,10 @@
   text-align: left;
 }
 .nav-location {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
   color: #d3c8df;
   font-size: 12px;
   font-weight: 400;
@@ -375,9 +378,17 @@
 }
 .limit-tag { color: #ffdda4; margin-left: auto; }
 .stage-presence {
+  gap: 6px;
+  min-width: 0;
   margin-top: 6px;
   font-size: 12px;
   color: #e2dcea;
+}
+.stage-presence svg {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  color: var(--accent);
 }
 .stage-presence span:first-of-type { max-width: 42%; }
 .stage-affection {
@@ -452,7 +463,8 @@
   .stage-hud, .stage-top-bar > button { background: #1a1528; backdrop-filter: none; }
 }
 .reveal {
-  align-self: flex-start;
+  align-self: center;
+  gap: 6px;
 }
 .profile-info {
   min-height: 0;
@@ -557,15 +569,12 @@ button.gold {
 .chat {
   position: relative;
   flex: 1;
+  width: 100%;
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
   background: #150f21c7;
-}
-.collapsed .chat {
-  margin-left: auto;
-  max-width: 60%;
 }
 .compliance {
   text-align: center;
@@ -949,110 +958,6 @@ button.gold {
   background: #321f1ce6;
   pointer-events: none;
 }
-.scene .stage-body {
-  flex-direction: column;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-}
-.scene-actor {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: flex-end;
-  flex: 1;
-  min-height: 92px;
-  max-height: 30dvh;
-  width: min(440px, 92%);
-  padding: 4px 12px 6px;
-  background: transparent;
-  border: 0;
-}
-.scene-actor:hover {
-  background: transparent !important;
-}
-.scene-portrait-wrap {
-  position: relative;
-  width: clamp(92px, 17dvh, 168px);
-  height: clamp(92px, 17dvh, 168px);
-  border-radius: 999px;
-  overflow: hidden;
-  border: 1.5px solid #ffffff45;
-  box-shadow: 0 12px 36px #070412ad, 0 0 28px #a78bfa33;
-}
-.scene-portrait {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  object-position: 50% 15%;
-}
-.scene-hud {
-  margin-top: -10px;
-  z-index: 1;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 12px;
-  border-radius: 999px;
-  background: #140f22eb;
-  border: 1px solid #ffffff30;
-  backdrop-filter: blur(12px);
-  font-size: 12px;
-  color: #e8dff7;
-  box-shadow: 0 6px 20px #06031080;
-}
-.scene-hud strong {
-  color: #fff4df;
-  font-family: var(--serif);
-}
-.scene-hud span {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  font-variant-numeric: tabular-nums;
-}
-.scene-hud svg {
-  color: #ffdda4;
-}
-.scene .chat {
-  width: 100%;
-  max-width: 1050px;
-  height: min(540px, 64dvh);
-  flex: 0 1 auto;
-  background: linear-gradient(#100a1bbc, #100c1cf2);
-}
-.scene .console {
-  background: none;
-}
-.choices {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 10px;
-  padding-top: 5px;
-  margin-bottom: 5px;
-  max-height: 18dvh;
-  overflow: auto;
-}
-.choices .option {
-  display: flex;
-  align-items: flex-start;
-  justify-content: flex-start;
-  font-size: 13px;
-  padding: 10px;
-  background: #8553db21;
-  border-color: #b392f454;
-}
-.choices .option:hover {
-  background: #8553db55;
-}
-.choices b {
-  flex-shrink: 0;
-  white-space: nowrap;
-  margin-right: 6px;
-  color: #c8adff;
-  font-variant-numeric: tabular-nums;
-}
 dialog.profile .modal-body {
   padding: 0;
 }
@@ -1271,18 +1176,6 @@ figure.photo img {
   .input textarea::placeholder {
     font-size: 12px;
   }
-  .scene .chat {
-    height: 78dvh;
-  }
-  .choices {
-    grid-template-columns: 1fr;
-    gap: 5px;
-    max-height: 22dvh;
-  }
-  .choices .option {
-    padding: 6px 9px;
-    font-size: 12px;
-  }
   .message-actions button {
     min-height: 36px;
     padding: 6px 4px;
@@ -1333,9 +1226,6 @@ figure.photo img {
   .stage-inner {
     padding-bottom: 0;
   }
-  .scene .chat {
-    height: 100%;
-  }
   .compliance {
     padding: 4px 10px;
   }
@@ -1350,9 +1240,6 @@ figure.photo img {
   .stream {
     flex: 1 0 150px;
   }
-  .choices {
-    max-height: 100px;
-  }
   .pop {
     max-height: 180px;
   }
@@ -1362,7 +1249,6 @@ figure.photo img {
 }
 
 @media (max-height: 780px) {
-  .scene .chat { height: 100%; }
   .stage .chat { overflow-y: auto; }
   .stream { flex: 1 0 150px; }
 }

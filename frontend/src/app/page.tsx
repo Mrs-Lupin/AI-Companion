@@ -13,7 +13,6 @@ import {
   Flame,
   Moon,
   Music,
-  Eye,
   Trash2,
   PencilLine,
   History,
@@ -528,49 +527,44 @@ export default function Discover() {
                 <Portrait character={c} className="cover" animated={hovered === c.id || focused === c.id} />
                 <button
                   type="button"
-                  tabIndex={-1}
-                  aria-hidden="true"
+                  aria-label={"预览 " + c.name}
                   className="cover-hit"
                   disabled={!!busy}
                   onClick={() => openPreview(c.id)}
                 />
                 <div className="poster-top">
                   <span className="min-w-0">
-                    <BookOpen size={15} /> <b className="truncate font-medium">{c.category || "开放长篇"}</b>
+                    <BookOpen size={15} className="shrink-0" /> <b className="truncate font-medium">{c.category || "开放长篇"}</b>
                   </span>
-                  <button
-                    className="ml-auto shrink-0 gap-1 rounded-full! px-2 py-2 text-xs"
-                    disabled={!!busy}
-                    onClick={() => openPreview(c.id)}
-                  >
-                    {busy === "preview-" + c.id ? <Loading /> : <Eye size={15} />} 预览序幕
-                  </button>
-                  {c.is_owner && !c.is_builtin && (
-                    <>
-                      <button
-                        className="icon"
-                        title="编辑角色与立绘"
-                        aria-label={"编辑角色 " + c.name}
-                        disabled={!!busy}
-                        onClick={() => openEditor(c)}
-                      >
-                        {busy === "edit-" + c.id ? <Loading /> : <PencilLine size={15} />}
-                      </button>
-                      <button className="icon" title="删除角色" aria-label={"删除角色 " + c.name}
-                        disabled={!!busy} onClick={() => setDeletingCard(c)}>
-                        <Trash2 size={16} />
-                      </button>
-                    </>
-                  )}
-                  <button
-                    className="icon"
-                    aria-label={saved ? "取消收藏 " + c.name : "收藏 " + c.name}
-                    aria-pressed={saved}
-                    disabled={!!busy}
-                    onClick={() => mark(c.id)}
-                  >
-                    <Bookmark fill={saved ? "currentColor" : "none"} />
-                  </button>
+                  <div className="ml-auto flex shrink-0 items-center gap-1.5">
+                    {busy === "preview-" + c.id && <span className="px-2 py-1.5 rounded-full"><Loading /></span>}
+                    {c.is_owner && !c.is_builtin && (
+                      <>
+                        <button
+                          className="icon"
+                          title="编辑角色与立绘"
+                          aria-label={"编辑角色 " + c.name}
+                          disabled={!!busy}
+                          onClick={() => openEditor(c)}
+                        >
+                          {busy === "edit-" + c.id ? <Loading /> : <PencilLine size={15} />}
+                        </button>
+                        <button className="icon" title="删除角色" aria-label={"删除角色 " + c.name}
+                          disabled={!!busy} onClick={() => setDeletingCard(c)}>
+                          <Trash2 size={16} />
+                        </button>
+                      </>
+                    )}
+                    <button
+                      className="icon"
+                      aria-label={saved ? "取消收藏 " + c.name : "收藏 " + c.name}
+                      aria-pressed={saved}
+                      disabled={!!busy}
+                      onClick={() => mark(c.id)}
+                    >
+                      <Bookmark fill={saved ? "currentColor" : "none"} />
+                    </button>
+                  </div>
                 </div>
                 <div className="poster-copy">
                   <div className="flex items-center gap-3">

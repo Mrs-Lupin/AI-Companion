@@ -139,7 +139,7 @@ Stage {stage}｜{lock['label']}｜{behavior}
 好感 {s['affection']} 信任 {s['trust']} 张力 {s['tension']}｜{s['current_mood']}｜{s['current_location']}｜{s['character_outfit']}
 对话第 {s['turn_count'] + 1} 轮，关系以最新对话为准。
 {boundary}
-以{'分支视觉小说' if s['scene_play_mode'] else '对话'}推进。禁止代码围栏。
+以对话推进。禁止代码围栏。
 按实际反应给出好感[-8,10]、信任[-6,8]、张力[-12,12]的整数变化量，不含线索奖励。张力随冲突、暧昧增强而升，随放松而降。
 +6 ~ +10（信任 +4 ~ +8）：看穿口是心非的偏爱或软肋、危机护短、兑现承诺，或 Limitless / Stage 2 下双向亲密交融。
 +2 ~ +5（信任 +1 ~ +4）：真诚接戏、默契配合、有效试探。

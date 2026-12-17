@@ -533,7 +533,7 @@ function StoryStream({
   const area = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
   const last = s.messages.at(-1)!;
-  const messages = s.scene_play_mode ? s.messages.slice(-1) : s.messages;
+  const messages = s.messages;
   function renderMessage(m: Message, index: number) {
     const { content, state_delta: delta } = active(m);
     if (m.role === "user") return <PlayerBubble key={m.id} content={content} />;

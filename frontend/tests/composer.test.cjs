@@ -1,5 +1,6 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
 const path = require("node:path");
 const { JSDOM } = require("jsdom");
 const { createJiti } = require("jiti");
@@ -83,7 +84,7 @@ test("Enter and Send clear before completion, restore on failure or Stop, and st
   assert.equal(document.querySelectorAll(".chat-choice").length, 3);
 });
 
-test("chat pills send once and recover failures without overwriting ScenePlay drafts", async (t) => {
+test("chat pills recover failures and respect drafts even with the legacy layout flag", async (t) => {
   const { input, sent, type, render, click, document, resolve } = mount(t);
   render(false, []);
   assert.equal(document.querySelector(".chat-choices"), null);
@@ -98,16 +99,19 @@ test("chat pills send once and recover failures without overwriting ScenePlay dr
   assert.equal(input.value, choices[1]);
   type("自己的草稿");
   render(true);
-  assert.equal(document.querySelector(".chat-choices"), null);
-  assert.equal(document.querySelectorAll(".choices .option").length, 3);
-  await click(".choices .option");
-  assert.equal(document.querySelector(".choices"), null);
-  await resolve(false);
   assert.equal(input.value, "自己的草稿");
+  assert.equal(input.placeholder, "输入台词或行动，Shift + Enter 换行");
+  assert.equal(document.querySelector(".chat-choices"), null);
+  assert.equal(document.querySelector(".choices"), null);
+  type("");
+  await click(".chat-choice");
+  assert.equal(document.querySelector(".chat-choices"), null);
+  await resolve(false);
+  assert.equal(input.value, choices[0]);
   assert.deepEqual(sent, [choices[1], choices[0]]);
 });
 
-async function mountStage(t, { desktop = false, affection = 20 } = {}) {
+async function mountStage(t, { desktop = false, affection = 20, scene = false } = {}) {
   const { window, document, root, jiti, click } = setup(t);
   window.matchMedia = () => ({ matches: desktop, addEventListener() {}, removeEventListener() {} });
   const { AppRouterContext } = require("next/dist/shared/lib/app-router-context.shared-runtime");
@@ -117,7 +121,7 @@ async function mountStage(t, { desktop = false, affection = 20 } = {}) {
     id: String(seq), seq, role, active_index: 0, variants: [{ content, choices }],
   });
   const opening = message(1, "assistant", "你想问什么？");
-  const saved = { id: "s", character_id: "c", messages: [opening], turn_count: 0,
+  const saved = { id: "s", character_id: "c", messages: [opening], turn_count: 0, scene_play_mode: scene,
     current_location: "诏狱", current_mood: "克制", stage_label: "初遇", unlocked_secret_count: 0, scene_index: 0, scene_turn_count: 0, next_scene_title: "风雪",
     transition_options: ["走侧门", "接路引"], affection, trust: 10, triggered_lore_ids: [],
     pinned_memories: [], diaries: [], moments: [] };
@@ -250,8 +254,8 @@ test("Story suppresses bystander TTS buttons and formats player *action* segment
   assert.equal(document.querySelector(".mine").textContent, "推开酒杯 我不喝青桃酒。");
 });
 
-test("Stage opens directly to the story, with tools and layout switching in compact menus", async (t) => {
-  const { click, document, input, api, saved } = await mountStage(t);
+test("Stage opens directly to the story with no layout switches in either menu", async (t) => {
+  const { click, document, input } = await mountStage(t);
   assert.equal(document.querySelector(".compliance").textContent, "虚构剧情 · 所有角色均设定为 18 周岁以上成年人");
   assert.ok(input && !input.readOnly);
   assert.equal(document.querySelectorAll(".chat-choice").length, 3);
@@ -261,21 +265,44 @@ test("Stage opens directly to the story, with tools and layout switching in comp
   assert.ok(document.querySelector('[aria-label="Limitless"]'));
   await click('[aria-label="剧场菜单"]');
   const menu = document.querySelector(".stage-menu").textContent;
-  for (const label of ["角色档案 & 故事书", "私密手记", "切换故事线", "切换全屏沉浸模式", "模型与图像 API 设置"]) {
+  for (const label of ["角色档案 & 故事书", "私密手记", "切换故事线", "模型与图像 API 设置"]) {
     assert.ok(menu.includes(label));
   }
-  const patch = t.mock.method(api, "patch", async (_, data) => ({ ...saved, ...data }));
-  await click(".stage-menu button:nth-child(4)");
+  assert.doesNotMatch(menu, /切换全屏沉浸模式|切换标准剧场布局/);
+  await click('[aria-label="剧场菜单"]');
   assert.equal(document.querySelector(".stage-menu"), null);
-  assert.equal(document.querySelectorAll(".choices .option").length, 3);
   await click('[title="更多功能"]');
   assert.deepEqual([...document.querySelectorAll(".more button span")].map((el) => el.textContent), [
-    "小手机", "拍立得", "动态影像", "私密手记", "回忆相册", "玩家角色卡", "已置顶记忆", "标准双栏布局",
+    "小手机", "拍立得", "动态影像", "私密手记", "回忆相册", "玩家角色卡", "已置顶记忆",
     "如果 · 分支", "记忆档案", "时光流逝", "开启新局",
   ]);
-  await click(".more button:nth-child(8)");
-  assert.deepEqual(patch.mock.calls.map((c) => c.arguments[1]), [{ scene_play_mode: true }, { scene_play_mode: false }]);
+  await click('[title="更多功能"]');
   assert.equal(document.querySelector(".more"), null);
+  assert.equal(document.querySelector("textarea"), input);
+});
+
+test("Legacy sessions keep the split stage, full history and chat pills across collapse and reveal", async (t) => {
+  const { click, document, saved, message, turn, input } = await mountStage(t, { desktop: true, scene: true });
+  assert.ok(document.querySelector(".stage-body > aside + section.chat"));
+  assert.equal(document.querySelector(".stage.scene, .scene-actor, .choices, .reveal"), null);
+  assert.equal(document.querySelectorAll(".chat-choices .chat-choice").length, 3);
+  turn.mock.mockImplementationOnce(async () => ({
+    session: { ...saved, turn_count: 1 }, newly_triggered_lores: [],
+    user_message: message(2, "user", choices[0]), assistant_message: message(3, "assistant", "看印泥。"),
+  }));
+  await click(".chat-choice");
+  assert.match(document.querySelector(".scroll").textContent, /你想问什么？.*追问密信的来历.*看印泥。/);
+
+  await click('[title="收起舞台"]');
+  assert.equal(document.querySelector("aside"), null);
+  assert.equal(document.querySelector(".stage-nav > .identity + .reveal").textContent, "显示舞台");
+  assert.ok(document.querySelector(".collapsed .stage-body > section.chat:only-child"));
+  const css = readFileSync(path.resolve(__dirname, "../src/app/stage.css"), "utf8");
+  assert.match(css, /^\.chat\s*\{[^}]*\bwidth:\s*100%/m);
+  assert.doesNotMatch(css, /\.chat\s*\{[^}]*max-width:\s*60%/);
+  await click('.stage-nav [title="显示舞台"]');
+  assert.ok(document.querySelector(".stage-body > aside + section.chat"));
+  assert.equal(document.querySelector(".reveal"), null);
   assert.equal(document.querySelector("textarea"), input);
 });
 
@@ -283,6 +310,9 @@ test("Desktop portrait keeps the synopsis, two meters and video generation in th
   const { click, document } = await mountStage(t, { desktop: true });
   assert.ok(document.querySelector('[aria-label="剧场菜单"]'));
   assert.match(document.querySelector(".stage-hud").textContent, /裴烬雪初遇.*20.*克制.*诏狱/);
+  assert.equal(document.querySelector('.stage-presence svg.lucide-smile[width="14"] + span.truncate').textContent, "克制");
+  assert.equal(document.querySelector('.stage-presence svg.lucide-map-pin[width="14"] + span.truncate').textContent, "诏狱");
+  assert.equal(document.querySelector('.identity .nav-location svg.lucide-map-pin[width="12"] + span.truncate').textContent, "诏狱");
   assert.equal(document.querySelector(".stage-telemetry"), null);
   assert.doesNotMatch(document.body.textContent, /羁绊评判标准|戏剧张力|解锁秘密|生成动态封面|红烛照亮书信/);
   await click(".stage-switch");
@@ -292,6 +322,34 @@ test("Desktop portrait keeps the synopsis, two meters and video generation in th
   assert.doesNotMatch(profile.textContent, /羁绊评判标准|戏剧张力/);
   await click(".stage-switch");
   assert.ok(document.querySelector(".stage-hud"));
+});
+
+test("Poster keeps category and owner actions while the cover opens the preview", async (t) => {
+  const { window, document, root, jiti, click } = setup(t);
+  window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  window.HTMLDialogElement.prototype.close = function () { this.open = false; };
+  const { AppRouterContext } = require("next/dist/shared/lib/app-router-context.shared-runtime");
+  const Discover = jiti("../src/app/page.tsx").default;
+  const { api } = jiti("../src/lib/api.ts");
+  const card = { id: "c", name: "裴烬雪", category: "古风", tags: [], is_owner: true, is_builtin: false, avatar_svg: "" };
+  t.mock.method(api, "authMe", async () => ({ authenticated: false }));
+  t.mock.method(api, "settings", async () => ({}));
+  t.mock.method(api, "characters", async () => [card]);
+  let finishPreview;
+  const preview = t.mock.method(api, "previewCharacter", () => new Promise((resolve) => { finishPreview = resolve; }));
+  await React.act(async () => root.render(React.createElement(AppRouterContext.Provider, { value: {} },
+    React.createElement(Discover))));
+  const poster = document.querySelector(".poster");
+  assert.doesNotMatch(poster.textContent, /预览序幕/);
+  assert.equal(poster.querySelector('.poster-top svg.lucide-book-open[width="15"] + b.truncate').textContent, card.category);
+  assert.deepEqual([...poster.querySelectorAll(".poster-top > .ml-auto button")].map((b) => b.getAttribute("aria-label")),
+    ["编辑角色 裴烬雪", "删除角色 裴烬雪", "收藏 裴烬雪"]);
+  await click('.cover-hit[aria-label="预览 裴烬雪"]');
+  assert.deepEqual(preview.mock.calls[0].arguments, [card.id]);
+  assert.ok(poster.querySelector('.poster-top [aria-label="加载中"]'));
+  await React.act(async () => finishPreview({ ...card, first_message: "你想问什么？" }));
+  assert.equal(poster.querySelector('.poster-top [aria-label="加载中"]'), null);
+  assert.match(document.querySelector("dialog[open]").textContent, /预览序幕 · 裴烬雪.*你想问什么？/);
 });
 
 test("Stage keeps a continuous stream, marks automatic cuts and only toasts affection and location", async (t) => {

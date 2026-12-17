@@ -7,7 +7,6 @@ import {
   ContactRound,
   Pin,
   BookHeart,
-  Clapperboard,
   Plus,
   ArrowUp,
   Square,
@@ -31,32 +30,29 @@ const features = [
   ["album", "回忆相册", Images, ""],
   ["persona", "玩家角色卡", ContactRound, ""],
   ["pins", "已置顶记忆", Pin, ""],
-  ["scene_toggle", "全屏沉浸布局", Clapperboard, ""],
   ["branch", "如果 · 分支", GitBranch, "💎1"],
   ["memory", "记忆档案", Brain, ""],
   ["timeskip", "时光流逝", Clock, "💎1"],
   ["fresh", "开启新局", RotateCcw, ""],
 ] as const;
-export type Tool = Exclude<(typeof features)[number][0], "scene_toggle">;
+export type Tool = (typeof features)[number][0];
 interface Props {
   s: Session;
   busy: boolean;
   pending: boolean;
   stop: () => void;
   open: (name: Tool) => void;
-  toggle: () => void;
   inspire: (refresh?: boolean) => Promise<Suggestion[] | undefined>;
   send: (content: string) => Promise<boolean>;
 }
 export function Composer({
-  s, busy, pending, stop, open, toggle, inspire, send,
+  s, busy, pending, stop, open, inspire, send,
 }: Props) {
   const [more, setMore] = useState(false);
   const [batch, setBatch] = useState<{ turn: string; ideas: Suggestion[]; inspiring: boolean }>();
   const [input, setInput] = useState("");
   const textarea = useRef<HTMLTextAreaElement>(null);
   const footer = useRef<HTMLElement>(null);
-  const scene = s.scene_play_mode;
   const last = s.messages.at(-1)!;
   const choices = active(last).choices;
   const turn = last.id + ":" + last.active_index + ":" + s.limitless_mode;
@@ -111,17 +107,7 @@ export function Composer({
   }
   return (
     <footer ref={footer} className="console">
-      {scene && !pending && (
-        <div className="choices">
-          {choices.map((choice, i) => (
-            <button className="option" key={i} disabled={busy} onClick={() => submit(choice)}>
-              <b>0{i + 1}</b>
-              {choice}
-            </button>
-          ))}
-        </div>
-      )}
-      {!scene && !pending && !input.trim() && choices.length > 0 && (
+      {!pending && !input.trim() && choices.length > 0 && (
         <div className="chat-choices" aria-label="剧情推进选项">
           {choices.map((choice, i) => (
             <button
@@ -161,9 +147,7 @@ export function Composer({
             readOnly={pending}
             aria-label="你的行动或台词"
             value={input}
-            placeholder={
-              pending ? "正在演绎…" : scene ? "也可以自由行动…" : "输入台词或行动，Shift + Enter 换行"
-            }
+            placeholder={pending ? "正在演绎…" : "输入台词或行动，Shift + Enter 换行"}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
@@ -202,12 +186,11 @@ export function Composer({
               key={id}
               onClick={() => {
                 setMore(false);
-                if (id === "scene_toggle") toggle();
-                else open(id);
+                open(id);
               }}
             >
               <Icon />
-              <span>{id === "scene_toggle" && scene ? "标准双栏布局" : label}</span>
+              <span>{label}</span>
               {cost && <small className="cost-tag">{cost}</small>}
             </button>
           ))}

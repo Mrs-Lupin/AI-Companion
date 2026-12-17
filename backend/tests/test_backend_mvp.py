@@ -300,6 +300,24 @@ def test_settings_health_cors(client):
     assert client.post("/api/settings", json={"base_url": "file:///abc"}).status_code == 422
 
 
+def test_legacy_scene_play_mode_uses_dialogue_and_resets_on_startup(client):
+    session = start(client)
+    edited = client.patch(path(session), json={"scene_play_mode": True}).json()
+    assert edited["scene_play_mode"] is True
+    game = Game.load(session["id"])
+    assert game.session["scene_play_mode"]
+    prompt = build_prompt(game.character, game.persona, game.session, game.history, [], game.entries)
+    assert any("以对话推进。禁止代码围栏。" in message["content"] for message in prompt)
+
+    db.init_db()
+    with db.connect() as conn:
+        row = conn.execute("SELECT scene_play_mode FROM sessions WHERE id=?", (session["id"],)).fetchone()
+        assert row["scene_play_mode"] == 0
+    restored = client.get(path(session)).json()
+    assert restored["scene_play_mode"] is False
+    assert restored["messages"] == session["messages"]
+
+
 def test_persona_session_controls_and_history(client):
     persona = post(client, "/api/personas", name="苏夏", gender="女", title="录音师",
                    appearance_tags="短发", background_story="找回遗失的声音", is_default=True)

@@ -20,7 +20,7 @@ import type { Session, Profile, Lore } from "@/lib/types";
 import { Portrait, safeImage } from "./UI";
 import type { Voice } from "./Story";
 
-// Both the actor and the full-screen scene use the same decoder lifecycle.
+// The portrait and backdrop share the same decoder lifecycle.
 type StageVideoProps = {
   src: string;
   muted: boolean;
@@ -181,8 +181,9 @@ export function Dossier({
                 {s.limitless_mode && <span className="limit-tag">Limitless</span>}
               </div>
               <div className="stage-presence">
+                <Smile size={14} />
                 <span className="truncate" title={s.current_mood}>{s.current_mood}</span>
-                ·
+                <MapPin size={14} />
                 <span className="truncate" title={s.current_location}>{s.current_location}</span>
               </div>
             </>
