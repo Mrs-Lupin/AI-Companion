@@ -92,20 +92,22 @@ test("admin billing, telemetry, alert clearing and public gateway settings", asy
   assert.ok(document.querySelector('dialog[open][aria-label="模型与网关设置"]'));
   await click("填入 DeepSeek Tavern 公网预设");
   const rp = document.querySelector('[name="public_rp_model"]');
-  assert.equal(rp.value, "deepseek-tavern-v2-pro-low-pure");
+  assert.equal(rp.value, "deepseek-tavern-v2-pro-ooc");
   const unlimited = document.querySelector('[name="public_limitless_model"]');
   assert.equal(unlimited.value, rp.value);
   assert.deepEqual(Array.from(unlimited.list.options, (o) => o.value),
-    ["deepseek-tavern-v2-pro-low-pure", "claude-fable-5-1-low", "deepseek-tavern-v2-pro-ooc", "grok-4.6"]);
+    ["deepseek-tavern-v2-pro-ooc", "deepseek-tavern-v2-pro-low-pure", "claude-fable-5-1-low", "grok-4.6"]);
   assert.deepEqual(Array.from(rp.list.options, (o) => o.value),
-    ["deepseek-v4-pro", "deepseek-tavern-v2-pro-low-pure", "glm-tavern-pro-v2-beta", "claude-fable-5-1-low"]);
+    ["deepseek-tavern-v2-pro-ooc", "deepseek-v4-pro", "deepseek-tavern-v2-pro-low-pure",
+      "glm-tavern-pro-v2-beta", "claude-fable-5-1-low"]);
   const input = document.querySelector('[name="public_utility_model"]');
   assert.equal(input.value, "claude-haiku-5-5");
   assert.deepEqual(Array.from(input.list.options, (o) => o.value),
-    ["claude-haiku-5-5", "deepseek-tavern-v2-pro-low-pure", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.8-flash", "deepseek-v4-flash"]);
+    ["claude-haiku-5-5", "deepseek-tavern-v2-pro-ooc", "deepseek-tavern-v2-pro-low-pure", "claude-fable-5-1-low",
+      "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.8-flash", "deepseek-v4-flash"]);
   await click("保存配置");
   await flushReport();
-  assert.equal(saved.public_rp_model, "deepseek-tavern-v2-pro-low-pure");
+  assert.equal(saved.public_rp_model, "deepseek-tavern-v2-pro-ooc");
   assert.equal(saved.public_limitless_model, saved.public_rp_model);
   assert.equal(saved.public_utility_model, "claude-haiku-5-5");
   assert.equal(document.querySelector("dialog"), null);

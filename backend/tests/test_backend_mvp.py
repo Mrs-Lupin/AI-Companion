@@ -945,6 +945,29 @@ def test_inspiration_uses_recent_active_dialogue(client, monkeypatch):
     assert post(client, url + "?refresh=true")["suggestions"][0]["style"] == "激进反击"
 
 
+def test_extra_tavern_choices_and_suggestions_keep_first_three(client):
+    from unittest.mock import AsyncMock
+    from app.core.prompt_engine import generate_inspirations
+
+    raw = '正文<choices>[" 追问 ","收起船票","转身","留步"]</choices>'
+    assert parse_choices(raw, ["备用"]) == ("正文", ["追问", "收起船票", "转身"])
+    mixed = [None, "", "追问", " 追问 ", "<state>隐藏", "字" * 301, "收起船票", "转身"]
+    assert parse_choices(f"<choices>{json.dumps(mixed)}</choices>", []) == ("", ["追问", "收起船票", "转身"])
+
+    game = Game.load(start(client)["id"])
+    router = LLMRouter(config.Settings(api_key=db.uid("mock")))
+    expected = ["船票还在吗？", "我把船票翻到背面。", "再陪我等一会儿吧。"]
+    for items in (
+        ["  船票还在吗？ ", {"content": expected[1]}, expected[2], "你想起那场雨了吗？", "我先收好这张票。"],
+        [expected[0], " 船票还在吗？ ", "<choices>无效", *expected[1:]],
+    ):
+        router.json_completion = AsyncMock(return_value={"suggestions": items})
+        result = asyncio.run(generate_inspirations(router, game.character, game.persona, game.history,
+                                                   game.entries, game.session))
+        assert [row["content"] for row in result] == expected
+        assert [row["style"] for row in result] == ["激进直球", "冷静试探", "欲擒故纵/示弱"]
+
+
 def test_inspiration_compact_context_and_fast_only(client, monkeypatch):
     from app.core.prompt_engine import generate_inspirations
     game = Game.load(start(client)["id"])
@@ -1182,15 +1205,15 @@ def test_auto_gateway_preserves_stored_profiles(client, monkeypatch):
     alt = ("https://openrouter.ai/api/v1", "other-test", "x-ai/grok-4.7")
     saved = post(client, "/api/settings", network_mode="auto", base_url=INTRANET, api_key="intra-key",
                  rp_standard_model="deepseek-v4-pro", image_base_url=INTRANET + "beta",
-                 public_base_url=TAVERN, public_api_key="pub-key", public_rp_model="deepseek-tavern-v2-pro-low-pure",
+                 public_base_url=TAVERN, public_api_key="pub-key",
                  limitless_base_url=alt[0], limitless_api_key=alt[1], rp_limitless_model=alt[2])
     assert saved["active_network_profile"] == "intranet"
     assert resolve_channels(config.settings(), False) == [(INTRANET, "intra-key", "deepseek-v4-pro"), alt]
     post(client, "/api/settings", video_audio=False)
     reachable = False
     cfg = config.settings()
-    assert resolve_channels(cfg, False) == [(TAVERN, "pub-key", "deepseek-tavern-v2-pro-low-pure"), alt]
-    assert resolve_channels(cfg, True) == [(TAVERN, "pub-key", "deepseek-tavern-v2-pro-low-pure"), alt]
+    assert resolve_channels(cfg, False) == [(TAVERN, "pub-key", "deepseek-tavern-v2-pro-ooc"), alt]
+    assert resolve_channels(cfg, True) == [(TAVERN, "pub-key", "deepseek-tavern-v2-pro-ooc"), alt]
     assert cfg.utility_fast_model == "claude-haiku-5-5" and cfg.embedding_model == ""
     assert cfg.image_base_url == TAVERN and polaroid_service.image_key(cfg) == "pub-key"
     assert (cfg.image_model, cfg.video_model) == ("nano-banana-2.1", "gk-video-3.5")
@@ -1290,7 +1313,7 @@ def test_tavern_rp_and_json(client, monkeypatch, stream, intro):
             assert data["model"] == "claude-haiku-5-5" and "response_format" not in data
             content = ' <THINK>hidden</THINK>\n<Content>```json\n{"content":"晚安"}\n```</Content>'
             return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
-        assert data["model"] == "deepseek-tavern-v2-pro-low-pure"
+        assert data["model"] == "deepseek-tavern-v2-pro-ooc"
         if data["stream"]:
             frames = "".join("data: " + json.dumps({"choices": [{"delta": {"content": ch}}]}) + "\n\n"
                              for ch in raw)

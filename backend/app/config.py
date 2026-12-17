@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data"
 _lock = Lock()
 _NETWORK_MODES = ("auto", "intranet", "public")
+_DEFAULT_TAVERN_MODEL = "deepseek-tavern-v2-pro-ooc"
 _INTRANET_SUFFIXES = (".qima-inc.com", ".internal", ".local", ".corp", ".lan")
 _probe_cache: dict[tuple[str, int], tuple[float, bool]] = {}
 _probe_lock = Lock()
@@ -89,8 +90,8 @@ class Settings:
     network_mode: str = "auto"
     public_api_key: str = ""
     public_base_url: str = "https://deepseektavern.com/v1"
-    public_rp_model: str = "deepseek-tavern-v2-pro-low-pure"
-    public_limitless_model: str = "deepseek-tavern-v2-pro-low-pure"
+    public_rp_model: str = _DEFAULT_TAVERN_MODEL
+    public_limitless_model: str = _DEFAULT_TAVERN_MODEL
     public_utility_model: str = "claude-haiku-5-5"
     public_image_model: str = "nano-banana-2.1"
     public_video_model: str = "gk-video-3.5"
@@ -190,7 +191,7 @@ def settings() -> Settings:
             image_model=(s.public_image_model.strip() or "nano-banana-2.1") if use_tavern else s.image_model,
             video_model=(s.public_video_model.strip() or "gk-video-3.5") if use_tavern else s.video_model,
             rp_standard_model=s.public_rp_model.strip() or s.rp_standard_model,
-            public_limitless_model=s.public_limitless_model.strip() or s.public_rp_model.strip() or "deepseek-tavern-v2-pro-low-pure",
+            public_limitless_model=s.public_limitless_model.strip() or s.public_rp_model.strip() or _DEFAULT_TAVERN_MODEL,
             utility_fast_model=s.public_utility_model.strip() or s.utility_fast_model,
             embedding_model="" if "/yz" in s.base_url else s.embedding_model,
         )

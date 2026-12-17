@@ -209,14 +209,24 @@ def read_tag(raw, name):
         return None
 
 
+def _first_three_valid(items, minimum, maximum):
+    valid = []
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        line = item.strip()
+        if minimum <= len(line) <= maximum and not TAIL.search(line) and line not in valid:
+            valid.append(line)
+            if len(valid) == 3:
+                return valid
+    return []
+
+
 def parse_choices(raw, fallback):
     prose, _ = split_prose(raw)
     options = read_tag(raw, "choices")
-    if (isinstance(options, list) and len(options) == 3
-            and all(isinstance(o, str) and 0 < len(o.strip()) <= 300 and not TAIL.search(o) for o in options)
-            and len({o.strip() for o in options}) == 3):
-        return prose.strip(), [o.strip() for o in options]
-    return prose.strip(), fallback
+    valid = _first_three_valid(options, 1, 300) if isinstance(options, list) else []
+    return prose.strip(), valid or fallback
 
 
 LIMITLESS_STYLES = ("大胆进攻", "暧昧挑逗", "欲擒故纵")
@@ -246,11 +256,11 @@ async def generate_inspirations(router, character, persona, history, entries, se
                  history=recent), strict=True, timeout=18.0 if limitless else 15.0,
             max_tokens=480, fast_only=not limitless, limitless=limitless)
         lines = result.get("suggestions") if result else None
-        if isinstance(lines, list) and len(lines) == 3:
-            lines = [line.get("content") if isinstance(line, dict) else line for line in lines]
-            if (all(isinstance(line, str) and 8 <= len(line.strip()) <= 80 and not TAIL.search(line)
-                    for line in lines) and len({line.strip() for line in lines}) == 3):
-                return [dict(style=style, content=line.strip()) for style, line in zip(styles, lines)]
+        if isinstance(lines, list):
+            contents = (line.get("content") if isinstance(line, dict) else line for line in lines)
+            valid = _first_three_valid(contents, 6, 96)
+            if valid:
+                return [dict(style=style, content=line) for style, line in zip(styles, valid)]
     return inspirations(entries, session, active(history[-1])["content"])
 
 

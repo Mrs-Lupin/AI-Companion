@@ -1019,8 +1019,8 @@ export function SettingsForm({
             <small>自动模式下，配置公网密钥后，内网不可达时会将剧情、辅助请求和朗读台词发送到公网网关。</small>
             <button type="button" className="secondary" onClick={() => update({
               public_base_url: "https://deepseektavern.com/v1",
-              public_rp_model: "deepseek-tavern-v2-pro-low-pure",
-              public_limitless_model: "deepseek-tavern-v2-pro-low-pure",
+              public_rp_model: "deepseek-tavern-v2-pro-ooc",
+              public_limitless_model: "deepseek-tavern-v2-pro-ooc",
               public_utility_model: "claude-haiku-5-5",
               public_image_model: "nano-banana-2.1",
               public_video_model: "gk-video-3.5",
@@ -1031,6 +1031,7 @@ export function SettingsForm({
             {secret("public")}
             {field("public_rp_model", "公网主剧情模型", "public-rp-models")}
             <datalist id="public-rp-models">
+              <option value="deepseek-tavern-v2-pro-ooc" />
               <option value="deepseek-v4-pro" />
               <option value="deepseek-tavern-v2-pro-low-pure" />
               <option value="glm-tavern-pro-v2-beta" />
@@ -1038,15 +1039,17 @@ export function SettingsForm({
             </datalist>
             {field("public_limitless_model", "公网 Limitless 破限模型", "public-limitless-models")}
             <datalist id="public-limitless-models">
+              <option value="deepseek-tavern-v2-pro-ooc" />
               <option value="deepseek-tavern-v2-pro-low-pure" />
               <option value="claude-fable-5-1-low" />
-              <option value="deepseek-tavern-v2-pro-ooc" />
               <option value="grok-4.6" />
             </datalist>
             {field("public_utility_model", "公网快速辅助模型", "public-utility-models")}
             <datalist id="public-utility-models">
               <option value="claude-haiku-5-5" />
+              <option value="deepseek-tavern-v2-pro-ooc" />
               <option value="deepseek-tavern-v2-pro-low-pure" />
+              <option value="claude-fable-5-1-low" />
               <option value="gemini-3.1-flash-lite" />
               <option value="gemini-3.5-flash-lite" />
               <option value="gemini-3.8-flash" />
