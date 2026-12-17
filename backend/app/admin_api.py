@@ -43,7 +43,7 @@ ACTIVITY = """
  UNION ALL SELECT id, created_at FROM users
 """
 AVG_TTFT = """COALESCE(ROUND(AVG(ttft_ms) FILTER(
-    WHERE status='ok' AND kind IN ('rp_turn','reroll','proactive') AND ttft_ms>0),1),0)"""
+    WHERE status='ok' AND kind IN ('rp_turn','scene_advance','reroll','proactive') AND ttft_ms>0),1),0)"""
 METRICS = """
  COUNT(*) calls, COALESCE(SUM(prompt_tokens+completion_tokens),0) total_tokens,
  COUNT(*) FILTER(WHERE status IN ('refusal_failover','refusal_blocked')) refusals,

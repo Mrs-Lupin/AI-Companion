@@ -76,6 +76,23 @@ function VideoLoop({ src, muted, asleep, actor = false }: StageVideoProps) {
   );
 }
 
+function ScoringGuide() {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="scoring-guide">
+      <button aria-expanded={open} onClick={() => setOpen(!open)}>? 羁绊评判标准</button>
+      {open && (
+        <div>
+          <p><b>上升 +2 ~ +10</b>　看穿口是心非、危机护短、默契配合或亲密升温。首次触碰隐藏线索额外 +2 ~ +4。</p>
+          <p><b>下降 -1 ~ -8</b>　敷衍欺骗、恶语驱赶，或未开 Limitless 时初遇强行冒犯。</p>
+          <p>张力随冲突或暧昧升高，放松时回落。</p>
+          <p>好感 ≥ 26 或发现 2 条秘密，进入试探动摇期并解锁手记。好感 ≥ 55 或发现 3 条秘密，进入卸防倾心期，解锁手记与纪念拍立得。持续互动也可能提前解锁。</p>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function Dossier({
   s,
   c,
@@ -202,6 +219,7 @@ export function Dossier({
                 ))}
                 <button onClick={() => setView("dossier")}>解锁秘密 {count}</button>
               </div>
+              <ScoringGuide />
               {c.cover_video_error && !stageVideo && generateCover && <small role="alert">{c.cover_video_error}</small>}
             </>
           )}
@@ -241,6 +259,7 @@ export function Dossier({
               {s.character_outfit}
             </span>
           </div>
+          <ScoringGuide />
           <div className="stats">
             {stats.map(([Icon, label, value]) => (
               <div key={label}>

@@ -207,6 +207,23 @@ function query(values: Record<string, string | number | boolean | undefined>) {
   return params.toString();
 }
 
+async function postTurn(
+  id: string,
+  action: "messages" | "advance-scene",
+  data: { content: string } | { choice?: string },
+  append: (chunk: string) => void,
+  signal: AbortSignal,
+  onStatus?: (label: string) => void,
+): Promise<TurnResult> {
+  const stream = typeof ReadableStream !== "undefined";
+  try {
+    const r = await request(sid(id) + "/" + action, "POST", { ...data, stream }, signal);
+    return await (stream && r.body ? readTurn(r.body, append, onStatus) : r.json());
+  } finally {
+    walletDirty();
+  }
+}
+
 export const api = {
   wallet: () => json<WalletStatus>("/wallet"),
   walletCheckin: () => json<CheckinResponse>("/wallet/checkin", "POST"),
@@ -330,20 +347,23 @@ export const api = {
   consolidateMemory: (id: string) => json<Session>(sid(id) + "/memory/consolidate", "POST"),
   proactiveCheck: (id: string, simulate_minutes = 0, reason_hint?: string) =>
     json<ProactiveResponse>(sid(id) + "/proactive-check", "POST", { simulate_minutes, reason_hint }),
-  async turn(
+  turn(
     id: string,
     content: string,
     append: (chunk: string) => void,
     signal: AbortSignal,
     onStatus?: (label: string) => void,
   ): Promise<TurnResult> {
-    const stream = typeof ReadableStream !== "undefined";
-    try {
-      const r = await request(sid(id) + "/messages", "POST", { content, stream }, signal);
-      return await (stream && r.body ? readTurn(r.body, append, onStatus) : r.json());
-    } finally {
-      walletDirty();
-    }
+    return postTurn(id, "messages", { content }, append, signal, onStatus);
+  },
+  advanceScene(
+    id: string,
+    choice: string | undefined,
+    append: (chunk: string) => void,
+    signal: AbortSignal,
+    onStatus?: (label: string) => void,
+  ): Promise<TurnResult> {
+    return postTurn(id, "advance-scene", { choice }, append, signal, onStatus);
   },
   change: (id: string, mid: string, patch?: { active_index: number } | { edited_content: string }) =>
     json<{ message: Message; session: SessionInfo }>(

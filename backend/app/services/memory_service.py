@@ -65,7 +65,7 @@ def rebuild_sheet(character, persona, history, entries, sheet=None):
     user = ""
     for msg in history:
         v = state.active(msg)
-        if msg["role"] == "user":
+        if msg["role"] == "user" or v.get("model_used") == "scene_transition":
             user = v["content"]
             continue
         delta = v["state_delta"] or {}
@@ -104,7 +104,7 @@ async def consolidate_sheet_llm(cfg, character, persona, session, history, curre
 def make_chunk(sid, block):
     lines = []
     for msg in block:
-        speaker = {"assistant": "角色", "user": "玩家", "system_event": "分支"}[msg["role"]]
+        speaker = state.speaker_label(msg)
         lines.append(f"{speaker}：{clean(state.active(msg)['content'])[:56]}")
     summary = "\n".join(lines)
     words = dict.fromkeys(re.findall(r"\w{2,12}", summary))

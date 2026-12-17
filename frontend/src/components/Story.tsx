@@ -1,4 +1,4 @@
-import { useCallback, useState, useEffect, useRef, useLayoutEffect } from "react";
+import { useCallback, useMemo, useState, useEffect, useRef, useLayoutEffect } from "react";
 import {
   AudioLines,
   GitBranch,
@@ -470,7 +470,28 @@ function Assistant({ m, voice, busy, edit, pin, branch, rewind }: { m: Message; 
     </article>
   );
 }
-type StoryProps = Actions & { session: Session; pending: string; partial: string; statusLabel: string };
+type StoryProps = Actions & {
+  session: Session;
+  pending: string;
+  partial: string;
+  statusLabel: string;
+  inSceneChat?: boolean;
+  onEnterSceneChat?: () => void;
+  firstTitle?: string;
+  initialLocation?: string;
+};
+
+function groupScenes(messages: Message[]) {
+  const groups: { marker?: Message; turns: Message[] }[] = [{ turns: [] }];
+  for (const m of messages) {
+    if (m.role === "system_event" && (active(m).state_delta?.scene_advance || active(m).content.startsWith("【第"))) {
+      groups.push({ marker: m, turns: [] });
+    } else {
+      groups.at(-1)!.turns.push(m);
+    }
+  }
+  return groups;
+}
 
 export function Story({ voice, ...props }: StoryProps & { voice?: Voice }) {
   return voice ? <StoryStream {...props} voice={voice} /> : <StandaloneStory {...props} />;
@@ -482,19 +503,39 @@ function StandaloneStory(props: StoryProps) {
   return <StoryStream {...props} voice={voice} />;
 }
 
+function ChatRecord({ count, children }: { count: number; children: () => React.ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary>💬 本幕内已自由对话 {count} 轮 · {open ? "收起记录" : "点击展开记录"}</summary>
+      {open && children()}
+    </details>
+  );
+}
+
 function StoryStream({
   session: s,
   pending,
   partial,
   statusLabel,
   voice,
+  inSceneChat = true,
+  onEnterSceneChat,
+  firstTitle,
+  initialLocation,
   ...actions
 }: StoryProps & { voice: Voice }) {
   const area = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
-  const scene = s.scene_play_mode;
-  const messages = scene ? s.messages.slice(-1) : s.messages;
-  const last = messages.at(-1)!;
+  const scenes = useMemo(() => groupScenes(s.messages), [s.messages]);
+  const current = scenes.at(-1)!;
+  const last = s.messages.at(-1)!;
+  const messages = s.scene_play_mode && !onEnterSceneChat ? s.messages.slice(-1) : current.turns;
+  function renderMessage(m: Message) {
+    if (m.role === "assistant") return <Assistant key={m.id} m={m} {...actions} voice={voice} />;
+    if (m.role === "user") return <PlayerBubble key={m.id} content={active(m).content} />;
+    return <p key={m.id} className="event">{active(m).content}</p>;
+  }
   const [showJump, setShowJump] = useState(false);
   useEffect(() => {
     const el = area.current!;
@@ -527,20 +568,36 @@ function StoryStream({
           setShowJump(!follow.current);
         }}
       >
-        {messages.map((m) =>
-          m.role === "assistant" ? (
-            <Assistant key={m.id} m={m} {...actions} voice={voice} />
-          ) : m.role === "user" ? (
-            <PlayerBubble key={m.id} content={active(m).content} />
-          ) : (
-            <p key={m.id} className="event">
-              {active(m).content}
-            </p>
-          ),
-        )}
+        {inSceneChat ? (
+          <>
+            {onEnterSceneChat && (
+              <p className="scene-lock">💬 场景驻留闲聊 · 当前锁定在「{s.current_location}」，对话不会跳出本幕场景</p>
+            )}
+            {messages.map(renderMessage)}
+          </>
+        ) : scenes.map((group) => {
+          const [opening, ...rest] = group.turns;
+          const count = rest.filter((m) => m.role === "user").length;
+          return (
+            <section key={group.marker?.id ?? "opening"} className="scene-chapter">
+              <h3 className="scene-chapter-banner">
+                {group.marker ? active(group.marker).content : "第一幕 · " + (firstTitle || s.title) + "｜" + (initialLocation || s.current_location)}
+              </h3>
+              {opening && renderMessage(opening)}
+              {count ? (
+                <div className="scene-chat-fold">
+                  <ChatRecord key={group === current ? "current" : "past"} count={count}>
+                    {() => rest.map(renderMessage)}
+                  </ChatRecord>
+                  {group === current && <button disabled={actions.busy} onClick={onEnterSceneChat}>继续在此幕闲聊 →</button>}
+                </div>
+              ) : rest.map(renderMessage)}
+            </section>
+          );
+        })}
         {pending && (
           <>
-            <PlayerBubble content={pending} />
+            {inSceneChat ? <PlayerBubble content={pending} /> : <p className="scene-chapter-banner">{pending}</p>}
             <Prose content={partial} prefix="pending" voice={voice} />
             <p className="progress" role="status">
               <Loading />

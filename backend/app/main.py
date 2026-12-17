@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from PIL import Image
 
 from . import admin_api, auth, config, db, schemas
-from .seed_data import OPENING_CHOICES
+from .seed_data import OPENING_CHOICES, default_scene_chapters
 from .services import video_service as video, safety_service as safety, wallet_service as wallet
 from .services.telemetry_service import record_event, scope
 from .core.llm_router import (LLMRouter, PROVIDER_ERRORS, SmartDramaFallback, close_http_pools,
@@ -320,6 +320,10 @@ async def test_settings(body: schemas.SettingsTestRequest) -> schemas.SettingsTe
     if body.target == "public":
         base_url = proposed.public_base_url.strip()
         model, key = proposed.public_rp_model, proposed.public_api_key
+    elif (body.target == "limitless" and config.resolve_network_profile(proposed) == "public"
+          and config._is_tavern_url(proposed.public_base_url) and not proposed.limitless_base_url.strip()):
+        base_url, key = proposed.public_base_url.strip(), proposed.public_api_key
+        model = proposed.public_limitless_model.strip() or proposed.public_rp_model
     elif body.target == "limitless":
         base_url = proposed.limitless_base_url.strip() or base_url
         model = proposed.rp_limitless_model
@@ -362,6 +366,8 @@ def reader_lore_content(content: str, is_builtin: bool = False) -> str:
 
 def public_character(character, entries, known=(), detail=True, user=None):
     result = {k: v for k, v in character.items() if k not in PRIVATE_FIELDS}
+    result["scene_chapters"] = [schemas.SceneChapter(**scene).model_dump()
+                                for scene in default_scene_chapters(character)]
     result["is_owner"] = bool(user and character.get("owner_user_id") == user["id"])
     result.update(lorebook_count=len(entries), secret_count=sum(e["is_secret_flag"] for e in entries))
     builtin = bool(character.get("is_builtin"))
@@ -484,6 +490,11 @@ def patch_character(char_id: str, body: schemas.CharacterPatch, user: CurrentUse
         if c["owner_user_id"] != user["id"] and user["role"] != "admin":
             raise HTTPException(403, "仅创建者或管理员可编辑此角色")
         if changes:
+            if "title" in changes:
+                chapters = default_scene_chapters(c)
+                if chapters[0]["title"] == c["title"]:
+                    chapters[0]["title"] = changes["title"]
+                    changes["scene_chapters"] = chapters
             db.update(conn, "characters", char_id, changes)
             if "title" in changes:
                 conn.execute("UPDATE sessions SET title=? WHERE character_id=? AND parent_session_id IS NULL",
@@ -555,6 +566,16 @@ def message(sid, seq, role, v):
                 variants=[v], active_index=0, created_at=db.now())
 
 
+def scene_at(chapters, index, current_location, choice=""):
+    if index < len(chapters):
+        return chapters[index]
+    return dict(index=index, title=f"自由续章 · 第 {index + 1} 幕",
+                location=choice if choice and len(choice) <= 18 else f"{current_location}·夜深转场",
+                goal="顺着当前羁绊与未了心事，在新的私密空间继续推进关系",
+                beats_hint="承接上一幕末尾的情绪与关系热度，自然切入新的独处空间并带来新的互动契机。",
+                transition_options=["在天亮前一起兑现约定", "换个安静的地方聊起未了心事"], continuation=True)
+
+
 def session_info(s, c, entries, conn=None):
     if conn is None:
         with db.connect() as reader:
@@ -562,7 +583,15 @@ def session_info(s, c, entries, conn=None):
     count = conn.execute("SELECT COUNT(*) FROM memory_chunks WHERE session_id=?", (s["id"],)).fetchone()[0]
     secrets = secret_count(entries, s["triggered_lore_ids"])
     stage = state.stage_number(s["affection"], secrets, turn_count=s.get("turn_count", 0), tension=s.get("tension", 0))
-    return dict(s, character_name=c["name"], stage_label=c["stage_secrets"][f"stage{stage}"]["label"],
+    chapters = default_scene_chapters(c)
+    index = s.get("scene_index", 0)
+    scene = scene_at(chapters, index, s["current_location"])
+    upcoming = scene_at(chapters, index + 1, s["current_location"])
+    return dict(s, scene_index=index, scene_turn_count=s.get("scene_turn_count", 0),
+                current_scene_title=scene["title"], current_scene_goal=scene["goal"],
+                next_scene_title=upcoming["title"], next_scene_location=upcoming["location"],
+                transition_options=scene["transition_options"], character_name=c["name"],
+                stage_label=c["stage_secrets"][f"stage{stage}"]["label"],
                 stage=stage, unlocked_secret_count=secrets, memory_chunks_count=count)
 
 
@@ -743,28 +772,47 @@ class Game:
         self.session.update(updated_at=db.now(), rolling_summary=state.summary(self.history))
         db.update(conn, "sessions", self.session["id"], self.session)
 
-    async def reply(self, text, hits, delta, *, angle=0, twist=False, stream=False, recalled=()):
+    async def reply(self, text, hits, delta, *, angle=0, twist=False, stream=False, recalled=(), target=None):
         """Yield display text and then the complete, persistable variant."""
         c, p, s = self.character, self.persona, self.session
-        prompt = build_prompt(c, p, s, self.history, hits, self.entries, angle, recalled)
+        prompt = build_prompt(c, p, s, self.history, hits, self.entries, angle, recalled,
+                              mode="scene_transition" if target else "in_scene_chat",
+                              target_scene=target, transition_choice=text if target else None)
         offline = ""
         if not self.config.api_key:
-            offline = (SmartDramaFallback.respond(c, p, s, text, hits, state.current_stage(s, self.entries),
-                                                  angle, twist) if self.history
-                       else SmartDramaFallback.opening(c, p, angle))
+            if target:
+                offline = SmartDramaFallback.transition(c, s, target, text, angle)
+            elif self.history:
+                offline = SmartDramaFallback.respond(c, p, s, text, hits, state.current_stage(s, self.entries),
+                                                     angle, twist)
+            else:
+                offline = SmartDramaFallback.opening(c, p, angle)
         if not self.history:
             prompt.append({"role": "user", "content": "从另一个视角重写以下三幕开场。保留两个⸻分隔符和最终悬念。\n"
                            + render(c["first_message"], c, p)})
         router = LLMRouter(self.config, s["id"], user_id=s["user_id"], character_id=c["id"],
-                           kind="reroll" if angle else "rp_turn")
+                           kind="reroll" if angle else "scene_advance" if target else "rp_turn")
         async for chunk in router.generate(prompt, offline, [], limitless=s["limitless_mode"],
                                            angle=angle, stream=stream, emit_thinking_status=stream):
             if stream:
                 yield chunk
         content = router.content
-        # Swipes retain their original score. Openings and branch prologues carry no delta.
-        if not angle and not twist:
-            delta = state.advance(s, c, self.entries, hits, text, router.state)
+        # Branch prologues may move the setting but never score or advance the plot.
+        if twist and not angle:
+            branch = state.advance(s, c, self.entries, [], text, router.state, allow_location_change=True)
+            if "current_location" in branch:
+                delta = {"current_location": branch["current_location"], "scene_index": s["scene_index"]}
+        elif not angle:
+            action = target["title"] if target and not text else text
+            delta = state.advance(s, c, self.entries, hits, action, router.state,
+                                  allow_location_change=bool(target))
+            if target:
+                location = target["location"]
+                if target.get("continuation") and isinstance(router.state, dict):
+                    proposed = router.state.get("location")
+                    if isinstance(proposed, str) and re.fullmatch(r"[^<>\r\n]{1,120}", proposed.strip()):
+                        location = proposed.strip()
+                delta.update(scene_advance=True, scene_index=target["index"], current_location=location)
         choices = router.choices
         if not choices:
             future = s.copy()
@@ -781,7 +829,8 @@ def rewind_message(session_id: str, message_id: str, user: CurrentUser):
     target = game.history[index]
     if target["seq"] <= 1:
         raise HTTPException(422, "开场序幕不可删除，可开启新局")
-    if target["role"] == "assistant" and index > 1 and game.history[index - 1]["role"] == "user":
+    if target["role"] == "assistant" and index > 1 and (
+            game.history[index - 1]["role"] == "user" or state.active(game.history[index - 1])["model_used"] == "scene_transition"):
         index -= 1
     game.rewind(index)
     with db.connect(write=True) as conn:
@@ -903,6 +952,10 @@ def diary_memories(game, hits):
 def local_diary(game, stage, history, memories):
     s, c = game.session, game.character
     lines = [" ".join(m["content"].replace("*", "").split()) for m in history if m["role"] == "user"]
+    # A milestone may be reached entirely through scene switches.
+    if history[-2]["role"] == "system_event":
+        choice = history[-2]["content"].partition("】")[2].strip()
+        lines.append(choice or f"和你一起走进{s['current_location']}的那一刻")
     latest = lines[-1]
     excerpt = latest if len(latest) <= 120 else latest[:60] + "……" + latest[-60:]
     spoken = re.findall(r'["“]([^"”\n]+)["”]', history[-1]["content"])
@@ -967,7 +1020,8 @@ async def generate_dynamic_diary(game, milestone_tag, hits):
                for m in game.history[-10:] if m["seq"] > 1]
     memories = diary_memories(game, hits)
     content = None
-    if game.config.api_key:
+    limitless = bool(s.get("limitless_mode"))
+    if resolve_channels(game.config, limitless):
         result = await LLMRouter(game.config, s["id"], user_id=s["user_id"],
                                  character_id=s["character_id"], kind="diary").json_completion(
             '以角色第一人称写《今夜私密手记》，只返回 JSON {"content":"正文"}。'
@@ -978,7 +1032,7 @@ async def generate_dynamic_diary(game, milestone_tag, hits):
             dict(character=c["name"], personality=c["personality"], player=game.persona["name"],
                  milestone=label, current_location=s["current_location"], outfit=s["character_outfit"],
                  mood=s["current_mood"], history=history,
-                 secrets=[dict(title=e["title"], content=e["content"]) for e in memories]))
+                 secrets=[dict(title=e["title"], content=e["content"]) for e in memories]), limitless=limitless)
         content = result.get("content") if result else None
     if not isinstance(content, str) or not content.strip() or len(content) > 4000 or refusal(content):
         content = local_diary(game, stage, history, memories)
@@ -1039,11 +1093,23 @@ async def play(game, body, receipt=None):
     try:
         s, c, entries = game.session, game.character, game.entries
         sid = s["id"]
-        user = message(sid, len(game.history) + 1, "user", variant(body.content, "user"))
+        target = None
+        if isinstance(body, schemas.AdvanceSceneRequest):
+            text = (body.choice or "").strip()
+            index = s["scene_index"] + 1
+            target = scene_at(default_scene_chapters(c), index, s["current_location"], text)
+            marker = f"【第 {index + 1} 幕 · {target['title']}｜{target['location']}】"
+            content = f"{marker} {text}" if text else marker
+            user = message(sid, len(game.history) + 1, "system_event",
+                           variant(content, "scene_transition", delta={"scene_index": index}))
+            query = text or f"{target['title']} {target['goal']}"
+        else:
+            content = query = text = body.content
+            user = message(sid, len(game.history) + 1, "user", variant(content, "user"))
         game.history.append(user)
-        hits, pending, recalled = await game.context(body.content)
+        hits, pending, recalled = await game.context(query)
         new = new_clues(s, hits)
-        async for packet in game.reply(body.content, hits, None, stream=body.stream, recalled=recalled):
+        async for packet in game.reply(text, hits, None, stream=body.stream, recalled=recalled, target=target):
             if isinstance(packet, str):
                 streamed_chunks += 1
                 yield packet
@@ -1055,8 +1121,11 @@ async def play(game, body, receipt=None):
         previous_stage = state.current_stage(s, entries)
         v = state.active(reply)
         state.apply_delta(s, v["state_delta"])
+        if target and target["location"] != s["current_location"]:
+            content = content.replace(marker, f"【第 {index + 1} 幕 · {target['title']}｜{s['current_location']}】", 1)
+            state.active(user)["content"] = content
         s["memory_sheet"] = memory.update_sheet_locally(
-            s["memory_sheet"], c, game.persona, s, body.content, v["content"], hits, v["state_delta"])
+            s["memory_sheet"], c, game.persona, s, content, v["content"], hits, v["state_delta"])
         journals, photo = [], None
         if milestones := pending_milestones(game, previous_stage):
             yield {"_status": "正在解锁羁绊私密手记与纪念拍立得…"}
@@ -1114,13 +1183,24 @@ async def stream_turn(game, body, receipt=None):
 
 @app.post("/api/sessions/{session_id}/messages", response_model=schemas.TurnResult)
 async def send_message(session_id: str, user: CurrentUser, body: schemas.Turn):
+    return await run_turn(session_id, user, body)
+
+
+@app.post("/api/sessions/{session_id}/advance-scene", response_model=schemas.TurnResult)
+async def advance_scene(session_id: str, user: CurrentUser, body: schemas.AdvanceSceneRequest | None = None):
+    return await run_turn(session_id, user, body or schemas.AdvanceSceneRequest())
+
+
+async def run_turn(session_id, user, body):
     game = Game.load(session_id, user)
     if user.get("is_guest") and (game.session["turn_count"] >= 3 or user["credits"] <= 0):
         raise HTTPException(402, {"code": "GUEST_TRIAL_ENDED",
                                   "message": "免费试玩 3 轮已满！立即注册正式账号立领 80 灵感水晶，当前剧情与解锁线索将自动保存"})
-    game.screen(body.content)
+    advancing = isinstance(body, schemas.AdvanceSceneRequest)
+    game.screen((body.choice or "") if advancing else body.content)
     limit(user)
-    receipt = wallet.reserve_credits(user, "rp_turn", **game.rp_price("剧情对话"))
+    receipt = wallet.reserve_credits(user, "scene_advance" if advancing else "rp_turn",
+                                     **game.rp_price("切幕推进" if advancing else "剧情对话"))
     if body.stream:
         return StreamingResponse(stream_turn(game, body, receipt), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
@@ -1174,8 +1254,15 @@ async def reroll(session_id: str, user: CurrentUser, message_id: str) -> schemas
             with scope("reroll", session=game.session):
                 msg["variants"].append(await proactive.proactive_variant(past, delta, label, angle=angle))
         else:
-            hits, pending, recalled = await past.context(text)
-            async for v in past.reply(text, hits, delta, angle=angle, twist=twist, recalled=recalled):
+            target = None
+            if delta and delta.get("scene_advance"):
+                text = text.partition("】")[2].strip()
+                target = scene_at(default_scene_chapters(game.character), delta["scene_index"],
+                                  past.session["current_location"], text)
+                target["location"] = delta["current_location"]
+                twist = False
+            hits, pending, recalled = await past.context(text or (target["title"] if target else ""))
+            async for v in past.reply(text, hits, delta, angle=angle, twist=twist, recalled=recalled, target=target):
                 msg["variants"].append(v)
         msg["active_index"] = angle
         return save_variant(game, msg, before, pending)
@@ -1211,21 +1298,27 @@ async def inspiration(session_id: str, user: CurrentUser, refresh: bool = False)
     limit(user)
     last = game.history[-1]
     cfg = game.config
-    cache_key = (session_id, last["id"], last["active_index"], cfg.base_url, cfg.utility_fast_model, bool(cfg.api_key))
-    if not refresh and cfg.api_key and cache_key in _inspiration_cache:
+    limitless = bool(game.session.get("limitless_mode"))
+    channels = resolve_channels(cfg, limitless)
+    live = bool(channels) if limitless else bool(cfg.api_key)
+    url, _, model = channels[0] if channels else ("", "", cfg.utility_fast_model)
+    cache_key = (session_id, last["id"], last["active_index"], cfg.base_url, cfg.utility_fast_model,
+                 limitless, url, model)
+    if not refresh and live and cache_key in _inspiration_cache:
         _inspiration_cache.move_to_end(cache_key)
-        record_event(cfg, kind="inspiration", provider_url="cache", model=cfg.utility_fast_model, status="cache_hit",
+        record_event(cfg, kind="inspiration", provider_url="cache", model=model if limitless else cfg.utility_fast_model,
+                     limitless_mode=limitless, status="cache_hit",
                      user_id=user["id"], session_id=session_id, character_id=game.character["id"])
         return {"suggestions": _inspiration_cache[cache_key]}
     router = LLMRouter(game.config, session_id, user_id=user["id"],
                        character_id=game.character["id"], kind="inspiration")
-    with wallet.charge(user, "inspiration", live_provider=bool(game.config.api_key), note="接戏灵感") as receipt:
+    with wallet.charge(user, "inspiration", live_provider=live, note="接戏灵感") as receipt:
         lines = await generate_inspirations(router, game.character, game.persona,
                                             game.history, game.entries, game.session)
         if lines == inspirations(game.entries, game.session, state.active(last)["content"]):
             if receipt:
                 wallet.refund_receipt(receipt, "灵感降级为本地模板自动退回")
-        elif cfg.api_key:
+        elif live:
             _inspiration_cache[cache_key] = lines
             _inspiration_cache.move_to_end(cache_key)
             while len(_inspiration_cache) > MAX_INSPIRATION_CACHE:
@@ -1400,6 +1493,8 @@ async def branch(session_id: str, user: CurrentUser, body: schemas.Branch):
         for msg in game.history:
             msg.update(id=db.uid("msg"), session_id=sid)
         async for v in game.reply(body.premise, hits, None, twist=True, recalled=recalled):
+            if v["state_delta"]:
+                state.apply_delta(game.session, v["state_delta"])
             game.history.append(message(sid, count + 2, "assistant", v))
         game.session["rolling_summary"] = state.summary(game.history)
         with db.connect(write=True) as conn:

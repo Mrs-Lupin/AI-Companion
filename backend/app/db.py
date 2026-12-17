@@ -65,7 +65,7 @@ CREATE TABLE IF NOT EXISTS characters (
  tags_json TEXT, avatar_svg TEXT, scene_bg_css TEXT, synopsis TEXT, chapter_goal TEXT,
  chapter_clue TEXT, personality TEXT, first_message TEXT, mes_example TEXT, visual_anchor TEXT,
  initial_affection INTEGER, initial_trust INTEGER, initial_tension INTEGER,
- initial_mood TEXT, initial_location TEXT, initial_outfit TEXT, stage_secrets_json TEXT,
+ initial_mood TEXT, initial_location TEXT, initial_outfit TEXT, stage_secrets_json TEXT, scene_chapters_json TEXT,
  phone_templates_json TEXT, chapter1_diary_template TEXT, chapter2_teaser TEXT,
  hot_score TEXT, is_builtin INTEGER DEFAULT 0, created_at TEXT NOT NULL
 );
@@ -95,6 +95,7 @@ CREATE TABLE IF NOT EXISTS sessions (
  triggered_lore_ids_json TEXT, chapter_completed INTEGER DEFAULT 0, active_bg_url TEXT, active_video_url TEXT,
  memory_sheet_json TEXT, memory_updated_turn INTEGER DEFAULT 0, last_user_active_at TEXT,
  last_proactive_at TEXT, proactive_count_since_reply INTEGER DEFAULT 0,
+ scene_index INTEGER DEFAULT 0, scene_turn_count INTEGER DEFAULT 0,
  turn_count INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT
 );
 CREATE INDEX IF NOT EXISTS recent_sessions ON sessions(updated_at DESC);
@@ -128,7 +129,7 @@ CREATE TABLE IF NOT EXISTS moments (
 CREATE UNIQUE INDEX IF NOT EXISTS one_finale ON moments(session_id) WHERE is_finale=1;
 CREATE INDEX IF NOT EXISTS session_album ON moments(session_id,created_at);
 """
-JSON_FIELDS = {"tags", "stage_secrets", "phone_templates", "keywords", "pinned_memories",
+JSON_FIELDS = {"tags", "stage_secrets", "scene_chapters", "phone_templates", "keywords", "pinned_memories",
                "triggered_lore_ids", "variants", "memory_sheet"}
 FLAGS = {"is_builtin", "is_public", "is_secret_flag", "is_default", "limitless_mode", "scene_play_mode",
          "chapter_completed", "is_finale", "email_verified", "is_disabled", "is_active", "is_guest"}
@@ -216,12 +217,13 @@ def _migrate(conn):
         "users": {"email": "TEXT", "email_verified": "INTEGER DEFAULT 0",
                   "is_disabled": "INTEGER DEFAULT 0", "is_guest": "INTEGER DEFAULT 0", "last_active_at": "TEXT",
                   "credits": "INTEGER DEFAULT 80", "vip_expires_at": "TEXT", "last_checkin_date": "TEXT"},
-        "characters": {"owner_user_id": "TEXT REFERENCES users(id)", "is_public": "INTEGER DEFAULT 0",
+        "characters": {"scene_chapters_json": "TEXT", "owner_user_id": "TEXT REFERENCES users(id)", "is_public": "INTEGER DEFAULT 0",
                        "avatar_url": "TEXT", "cover_video_url": "TEXT", "cover_video_status": "TEXT",
                        "cover_video_task_id": "TEXT", "cover_video_error": "TEXT"},
         "moments": {"video_url": "TEXT", "video_status": "TEXT", "video_task_id": "TEXT", "video_error": "TEXT"},
         "personas": {"user_id": "TEXT REFERENCES users(id)"},
-        "sessions": {"active_video_url": "TEXT", "user_id": "TEXT REFERENCES users(id)", "memory_sheet_json": "TEXT",
+        "sessions": {"scene_index": "INTEGER DEFAULT 0", "scene_turn_count": "INTEGER DEFAULT 0",
+                     "active_video_url": "TEXT", "user_id": "TEXT REFERENCES users(id)", "memory_sheet_json": "TEXT",
                      "memory_updated_turn": "INTEGER DEFAULT 0", "last_user_active_at": "TEXT",
                      "last_proactive_at": "TEXT", "proactive_count_since_reply": "INTEGER DEFAULT 0"},
     }.items():
@@ -229,6 +231,8 @@ def _migrate(conn):
         for name, definition in additions.items():
             if name not in columns:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+    conn.execute("UPDATE sessions SET scene_index=0 WHERE scene_index IS NULL")
+    conn.execute("UPDATE sessions SET scene_turn_count=0 WHERE scene_turn_count IS NULL")
     conn.execute("UPDATE users SET credits=80 WHERE credits IS NULL")
     conn.execute("""UPDATE sessions SET memory_sheet_json=
                     '{"user_profile":[],"key_events":[],"items_and_places":[],"open_threads":[]}'
@@ -256,9 +260,10 @@ def init_db():
                 add_character(conn, dict(character, is_public=True), entries)
                 continue
             stages = json.dumps(character["stage_secrets"], ensure_ascii=False)
-            conn.execute("""UPDATE characters SET stage_secrets_json=?
-                            WHERE id=? AND is_builtin=1 AND stage_secrets_json IS NOT ?""",
-                         (stages, character["id"], stages))
+            scenes = json.dumps(character["scene_chapters"], ensure_ascii=False)
+            conn.execute("""UPDATE characters SET stage_secrets_json=?, scene_chapters_json=?
+                            WHERE id=? AND is_builtin=1 AND (stage_secrets_json IS NOT ? OR scene_chapters_json IS NOT ?)""",
+                         (stages, scenes, character["id"], stages, scenes))
             for entry in entries:
                 if not conn.execute("SELECT 1 FROM lorebook_entries WHERE id=?", (entry["id"],)).fetchone():
                     insert(conn, "lorebook_entries", entry)

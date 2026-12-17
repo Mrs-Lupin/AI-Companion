@@ -99,6 +99,7 @@ class SettingsPatch(Request):
     clear_public_api_key: bool = False
     public_base_url: Text | None = None
     public_rp_model: Label | None = None
+    public_limitless_model: Label | None = None
     public_utility_model: Label | None = None
     public_image_model: Label | None = None
     public_video_model: Label | None = None
@@ -154,6 +155,7 @@ class PublicSettings(BaseModel):
     masked_public_api_key: str
     public_base_url: str
     public_rp_model: str
+    public_limitless_model: str
     public_utility_model: str
     public_image_model: str
     public_video_model: str
@@ -227,6 +229,19 @@ class MemorySheetPatch(Request):
 class ProactiveRequest(Request):
     simulate_minutes: int = Field(0, ge=0, le=525600)
     reason_hint: str | None = Field(None, max_length=500)
+
+
+class SceneChapter(BaseModel):
+    index: int
+    title: str
+    location: str
+    goal: str
+    transition_options: list[str] = Field(default_factory=list)
+
+
+class AdvanceSceneRequest(Request):
+    choice: str | None = Field(None, max_length=600)
+    stream: bool = False
 
 
 class Turn(Request):

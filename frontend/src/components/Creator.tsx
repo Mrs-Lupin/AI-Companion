@@ -758,6 +758,7 @@ export function SettingsForm({
     network_mode: s.network_mode,
     public_base_url: s.public_base_url,
     public_rp_model: s.public_rp_model,
+    public_limitless_model: s.public_limitless_model,
     public_utility_model: s.public_utility_model,
     public_image_model: s.public_image_model,
     public_video_model: s.public_video_model,
@@ -1018,8 +1019,9 @@ export function SettingsForm({
             <small>自动模式下，配置公网密钥后，内网不可达时会将剧情、辅助请求和朗读台词发送到公网网关。</small>
             <button type="button" className="secondary" onClick={() => update({
               public_base_url: "https://deepseektavern.com/v1",
-              public_rp_model: "deepseek-v4-pro",
-              public_utility_model: "gemini-3.5-flash-lite",
+              public_rp_model: "deepseek-tavern-v2-pro-low-pure",
+              public_limitless_model: "deepseek-tavern-v2-pro-low-pure",
+              public_utility_model: "claude-haiku-5-5",
               public_image_model: "nano-banana-2.1",
               public_video_model: "gk-video-3.5",
             })}>
@@ -1034,8 +1036,17 @@ export function SettingsForm({
               <option value="glm-tavern-pro-v2-beta" />
               <option value="claude-fable-5-1-low" />
             </datalist>
+            {field("public_limitless_model", "公网 Limitless 破限模型", "public-limitless-models")}
+            <datalist id="public-limitless-models">
+              <option value="deepseek-tavern-v2-pro-low-pure" />
+              <option value="claude-fable-5-1-low" />
+              <option value="deepseek-tavern-v2-pro-ooc" />
+              <option value="grok-4.6" />
+            </datalist>
             {field("public_utility_model", "公网快速辅助模型", "public-utility-models")}
             <datalist id="public-utility-models">
+              <option value="claude-haiku-5-5" />
+              <option value="deepseek-tavern-v2-pro-low-pure" />
               <option value="gemini-3.1-flash-lite" />
               <option value="gemini-3.5-flash-lite" />
               <option value="gemini-3.8-flash" />
@@ -1065,7 +1076,7 @@ export function SettingsForm({
             <ChevronDown className="ml-auto shrink-0" size={16} />
           </summary>
           <div className="stack pt-3">
-            <small>开启 Limitless 或标准模型拒答时，对话会发送到此通道。独立地址需单独填写密钥。</small>
+            <small>使用 DeepSeek Tavern 时，Limitless 优先走公网破限模型，此通道用于故障切换。其他网关开启 Limitless 时优先走此通道。独立地址需单独填写密钥。</small>
             <div className="flex flex-wrap gap-2 text-xs">
               <button type="button" className="secondary" onClick={() => update({
                 limitless_base_url: "https://openrouter.ai/api/v1",

@@ -37,6 +37,11 @@ const features = [
 ] as const;
 export type Tool = (typeof features)[number][0] | "persona" | "pins";
 interface Props {
+  inSceneChat?: boolean;
+  transitionOpen?: boolean;
+  onEnterChat?: () => void;
+  onExitChat?: () => void;
+  onAdvanceScene?: (choice?: string) => Promise<boolean> | void;
   s: Session;
   busy: boolean;
   pending: boolean;
@@ -46,7 +51,10 @@ interface Props {
   inspire: (refresh?: boolean) => Promise<Suggestion[] | undefined>;
   send: (content: string) => Promise<boolean>;
 }
-export function Composer({ s, busy, pending, stop, open, toggle, inspire, send }: Props) {
+export function Composer({
+  s, busy, pending, stop, open, toggle, inspire, send,
+  inSceneChat = true, transitionOpen, onEnterChat, onExitChat, onAdvanceScene,
+}: Props) {
   const [more, setMore] = useState(false);
   const [batch, setBatch] = useState<{ turn: string; ideas: Suggestion[]; inspiring: boolean }>();
   const [input, setInput] = useState("");
@@ -55,7 +63,7 @@ export function Composer({ s, busy, pending, stop, open, toggle, inspire, send }
   const scene = s.scene_play_mode;
   const last = s.messages.at(-1)!;
   const choices = active(last).choices;
-  const turn = last.id + ":" + last.active_index;
+  const turn = last.id + ":" + last.active_index + ":" + s.limitless_mode + ":" + inSceneChat;
   if (batch && batch.turn !== turn) setBatch(undefined);
   const ideas = batch?.ideas ?? [];
   const inspiring = batch?.inspiring ?? false;
@@ -70,10 +78,14 @@ export function Composer({ s, busy, pending, stop, open, toggle, inspire, send }
     setBatch((current) => current === request ? { turn, ideas: next ?? ideas, inspiring: false } : current);
   }
   useLayoutEffect(() => {
-    const el = textarea.current!;
+    const el = textarea.current;
+    if (!el) {
+      if (transitionOpen) footer.current?.querySelector<HTMLButtonElement>(".scene-transition")?.focus();
+      return;
+    }
     el.style.height = "auto";
     el.style.height = el.scrollHeight + "px";
-  }, [input]);
+  }, [input, inSceneChat, transitionOpen]);
   useEffect(() => {
     function outside(e: PointerEvent) {
       if (!footer.current?.contains(e.target as Node)) {
@@ -106,7 +118,34 @@ export function Composer({ s, busy, pending, stop, open, toggle, inspire, send }
   }
   return (
     <footer ref={footer} className="console">
-      {scene && !pending && (
+      {!inSceneChat && (
+        <div className="scene-director-console" aria-label="切换至下一幕场景">
+          {pending ? (
+            <button className="scene-transition" onClick={stop} title="停止生成"><Square /> 停止生成</button>
+          ) : (
+            <>
+              <div className="scene-next">
+                <strong>🎬 推动下一步主线 → 切入《{s.next_scene_title || "自由新幕"}》</strong>
+                <span>📍 {s.next_scene_location || "下一场景"}</span>
+              </div>
+              <div className="scene-options">
+                {s.transition_options?.map((choice, i) => (
+                  <button className="scene-transition" key={i} disabled={busy} onClick={() => onAdvanceScene?.(choice)}>
+                    <b>0{i + 1}</b> {choice}
+                  </button>
+                ))}
+                <button className="scene-transition direct" disabled={busy} onClick={() => onAdvanceScene?.()}>
+                  直接切入下一幕 →
+                </button>
+              </div>
+              <button className="scene-stay" disabled={busy} onClick={onEnterChat}>
+                💬 留在本幕自由聊天 <small>在「{s.current_location}」内自由对话 / 调情 / 探索线索</small>
+              </button>
+            </>
+          )}
+        </div>
+      )}
+      {inSceneChat && scene && !pending && (
         <div className="choices">
           {choices.map((choice, i) => (
             <button className="option" key={i} disabled={busy} onClick={() => submit(choice)}>
@@ -116,7 +155,7 @@ export function Composer({ s, busy, pending, stop, open, toggle, inspire, send }
           ))}
         </div>
       )}
-      {!scene && !pending && !input.trim() && choices.length > 0 && (
+      {inSceneChat && !scene && !pending && !input.trim() && choices.length > 0 && (
         <div className="chat-choices" aria-label="剧情推进选项">
           {choices.map((choice, i) => (
             <button
@@ -133,6 +172,9 @@ export function Composer({ s, busy, pending, stop, open, toggle, inspire, send }
           ))}
         </div>
       )}
+      {inSceneChat && onExitChat && (
+        <button className="scene-exit" disabled={busy} onClick={onExitChat}>← 退出闲聊 · 去切下一幕</button>
+      )}
       <div className="quick">
         <button disabled={busy} onClick={() => open("persona")} title="玩家角色卡">
           <ContactRound />
@@ -142,20 +184,23 @@ export function Composer({ s, busy, pending, stop, open, toggle, inspire, send }
           <Pin />
           已置顶 {s.pinned_memories.length || ""}
         </button>
-        <button
+        {inSceneChat && <button
           disabled={busy}
           onClick={toggle}
           title={scene ? "沉浸聊天模式" : "ScenePlay 全屏剧场模式"}
         >
           {scene ? <MessagesSquare /> : <Clapperboard />}
           {scene ? "沉浸聊天" : "ScenePlay"}
-        </button>
+        </button>}
         <button disabled={busy} onClick={() => open("diary")} title="羁绊手账">
           <BookHeart />
           羁绊手账
         </button>
+        {!inSceneChat && (
+          <button disabled={busy} aria-expanded={more} onClick={() => setMore(!more)}>更多功能 <Plus /></button>
+        )}
       </div>
-      <div className="compose">
+      {inSceneChat && <div className="compose">
         <button
           className="icon bulb"
           title="接戏灵感"
@@ -211,7 +256,7 @@ export function Composer({ s, busy, pending, stop, open, toggle, inspire, send }
             {pending ? <Square size={15} fill="currentColor" /> : busy ? <Loading /> : <ArrowUp />}
           </button>
         </div>
-      </div>
+      </div>}
       {more && (
         <div className="more pop">
           {features.map(([id, label, Icon, cost]) => (

@@ -91,7 +91,7 @@ export function WalletBadge({ user, onClick }: { user: User; onClick: () => void
 }
 
 const items = [
-  ["剧情对话 / 重刷 / 分支 / 主动来信", "rp_turn"], ["Limitless 模式下的以上互动", "rp_turn_limitless"],
+  ["剧情对话 / 切幕 / 重刷 / 分支 / 主动来信", "rp_turn"], ["Limitless 模式下的以上互动", "rp_turn_limitless"],
   ["接戏灵感", "inspiration"], ["手动整理记忆", "memory_consolidate"], ["首次语音合成", "tts"],
   ["AI 编剧", "story_compiler"], ["拍立得", "polaroid"], ["5 秒动态影像", "video"],
 ];

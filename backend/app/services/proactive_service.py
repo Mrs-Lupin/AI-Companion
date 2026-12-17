@@ -110,7 +110,7 @@ async def check_and_generate_proactive(game, simulate_minutes: int = 0, reason_h
     label = elapsed_label(minutes)
     tension = s["tension"]
     moods = WAITING_MOODS.get(game.character["id"], MOODS)
-    delta = dict(turn_count=0, triggered_lore_ids=[], affection=0,
+    delta = dict(scene_index=s.get("scene_index", 0), turn_count=0, triggered_lore_ids=[], affection=0,
                  trust=-1 if minutes >= 180 and s["trust"] > 10 and s["affection"] < 40 else 0,
                  tension=min(100, tension + (3 if tension >= 45 else 2)) - tension,
                  current_mood=moods[state.current_stage(s, game.entries)], proactive=True,

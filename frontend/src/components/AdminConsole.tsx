@@ -49,7 +49,7 @@ const select = "max-w-full rounded-xl border border-white/15 bg-[#181324] px-3 p
 const muted = "text-xs text-zinc-400";
 const gold = "text-amber-200";
 const format = (n: number) => n.toLocaleString("zh-CN");
-const hasTTFT = (kind: string, ms: number) => ["rp_turn", "reroll", "proactive"].includes(kind) && ms > 0;
+const hasTTFT = (kind: string, ms: number) => ["rp_turn", "scene_advance", "reroll", "proactive"].includes(kind) && ms > 0;
 const time = (iso: string | null) => (iso ? new Date(iso).toLocaleString("zh-CN", { hour12: false }) : "—");
 const average = (n: number, total: number) => (total ? (n / total).toFixed(1) : "0");
 const statusName = {
@@ -64,6 +64,7 @@ const statusName = {
 const kinds: Record<string, string> = {
   safety: "安全护栏",
   rp_turn: "剧情",
+  scene_advance: "切幕",
   reroll: "重刷",
   proactive: "主动消息",
   tts: "语音",

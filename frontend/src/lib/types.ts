@@ -56,6 +56,7 @@ export interface Settings {
   masked_public_api_key: string;
   public_base_url: string;
   public_rp_model: string;
+  public_limitless_model: string;
   public_utility_model: string;
   public_image_model: string;
   public_video_model: string;
@@ -96,7 +97,15 @@ export type SettingsPatch = Partial<
   }
 >;
 type VideoStatus = "running" | "failed" | "ready" | null;
+export interface SceneChapter {
+  index: number;
+  title: string;
+  location: string;
+  goal: string;
+  transition_options: string[];
+}
 export interface Character {
+  scene_chapters?: SceneChapter[];
   cover_video_url?: string | null;
   cover_video_status?: VideoStatus;
   cover_video_error?: string | null;
@@ -156,6 +165,13 @@ export interface Persona {
   created_at: string;
 }
 export interface SessionRow {
+  scene_index?: number;
+  scene_turn_count?: number;
+  current_scene_title?: string;
+  current_scene_goal?: string;
+  next_scene_title?: string | null;
+  next_scene_location?: string | null;
+  transition_options?: string[];
   id: string;
   character_id: string;
   character_name: string;

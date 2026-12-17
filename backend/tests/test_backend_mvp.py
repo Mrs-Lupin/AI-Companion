@@ -26,7 +26,7 @@ from app.core.llm_router import LLMRouter, SmartDramaFallback, clean_model_outpu
 from app.core.lorebook import scan_lorebook
 from app.core.prompt_engine import build_prompt, inspirations, pacing_directive, parse_choices, read_tag, render
 from app.main import Game, app
-from app.seed_data import BUILTINS, LORE_ALTERNATIVES, OPENING_CHOICES, PERSONAS
+from app.seed_data import BUILTINS, default_scene_chapters, custom_character, LORE_ALTERNATIVES, OPENING_CHOICES, PERSONAS
 from app.services import state_machine as state, story_compiler
 from app.services import wallet_service as wallet, safety_service as safety
 from app.services import memory_service, polaroid_service, proactive_service, telemetry_service, tts_service, video_service
@@ -275,7 +275,7 @@ def test_story_milestones(client, cid, first, last, early_voice, late_voice, pla
         assert "披肩" in turn(client, s, "披上披肩")["session"]["character_outfit"]
         assert "披肩" not in turn(client, s, "取下披肩")["session"]["character_outfit"]
     moved = turn(client, s, f"取下{item}，和我去{place}")["session"]
-    assert moved["current_location"] == place and item not in moved["character_outfit"]
+    assert moved["current_location"] == s["current_location"] and item not in moved["character_outfit"]
     if cid == XIEWUWANG:
         assert "银发披散" in moved["character_outfit"]
     assert turn(client, s, "重新戴上")["session"]["character_outfit"] == s["character_outfit"]
@@ -415,7 +415,7 @@ def test_inspiration_phone_and_polaroid(client):
     assert phone["stage_label"] == "戒备压迫期" and all(phone[k] for k in
         ("battery", "time", "secret_notes", "recent_chats", "search_history", "unsent_drafts"))
     r = turn(client, s, "脱下西装，和我去露台。")
-    assert r["session"]["current_location"] == "露台" and "白衬衫" in r["session"]["character_outfit"]
+    assert r["session"]["current_location"] == s["current_location"] and "白衬衫" in r["session"]["character_outfit"]
     after = client.get(root + "/phone").json()
     assert after["stage_label"] == "试探动摇期" and after["unsent_drafts"] != phone["unsent_drafts"]
     assert "进口胃药" in str(after["secret_notes"])
@@ -423,7 +423,7 @@ def test_inspiration_phone_and_polaroid(client):
     assert [x["style"] for x in suggestions] == ["激进反击", "冷静试探", "示弱拉扯"]
     assert len({x["content"] for x in suggestions}) == 3
     photo = post(client, root + "/polaroid", custom_note="今晚 < & >")
-    assert not photo["is_finale"] and "露台" in photo["location_stamp"]
+    assert not photo["is_finale"] and s["current_location"] in photo["location_stamp"]
     assert photo["image_url"].startswith("data:image/svg+xml;base64,")
     svg = base64.b64decode(photo["image_url"].split(",", 1)[1])
     assert "今晚 < & >" in "".join(ElementTree.fromstring(svg).itertext())
@@ -506,8 +506,8 @@ def test_affection_milestones_reentry_and_gated_lore(client):
     assert major["session"]["affection"] == 55 and major["session"]["unlocked_secret_count"] == 0
     assert major["new_diary"]["affection_snapshot"] == 55 and major["new_polaroid"]["is_finale"]
     assert "蓝色的花" in major["new_diary"]["content"]
-    assert major["session"]["current_location"] == "冰岛的黑沙滩"
-    assert "冰岛的黑沙滩" in major["new_polaroid"]["location_stamp"]
+    assert major["session"]["current_location"] == s["current_location"]
+    assert s["current_location"] in major["new_polaroid"]["location_stamp"]
     assert client.get(path(s) + "/phone").json()["stage_label"] == "破冰沦陷期"
     for line in ["别碰我"] * 7 + ["我相信你"] * 14:
         later = turn(client, s, line)
@@ -621,7 +621,7 @@ def test_diary_uses_active_history_and_only_unlocked_lore(client, monkeypatch):
     result = turn(client, s, "一起去走廊，摘下手套，看看怀表。")
     data, = requests
     assert data["personality"] == BUILTINS[1][0]["personality"] and data["milestone"] == "试探动摇期"
-    assert data["current_location"] == "走廊" and "露出手腕" in data["outfit"]
+    assert data["current_location"] == s["current_location"] and "露出手腕" in data["outfit"]
     assert "冰岛" in data["history"][0]["content"]
     assert "怀表" in data["history"][-2]["content"] and "船票" in data["history"][-1]["content"]
     assert len(data["secrets"]) == 2 and "蓝墨" in str(data["secrets"]) and "监控" not in str(data)
@@ -852,7 +852,7 @@ def test_live_state_and_lore_apply_once(client, monkeypatch, stream):
     assert (delta["affection"], delta["trust"], delta["tension"]) == (12, -5, 12)
     saved = client.get(path(s)).json()
     assert "<state" not in str(saved) and "<choices" not in str(saved)
-    assert saved["current_mood"] == meta["mood"] and saved["current_location"] == meta["location"]
+    assert saved["current_mood"] == meta["mood"] and saved["current_location"] == s["current_location"] != meta["location"]
     assert saved["character_outfit"] == meta["outfit"] and saved["turn_count"] == 1
     assert saved["triggered_lore_ids"] == [result["newly_triggered_lores"][0]["id"]]
     rolled = post(client, path(s) + "/messages/" + result["assistant_message"]["id"] + "/reroll")
@@ -1190,8 +1190,8 @@ def test_auto_gateway_preserves_stored_profiles(client, monkeypatch):
     reachable = False
     cfg = config.settings()
     assert resolve_channels(cfg, False) == [(TAVERN, "pub-key", "deepseek-tavern-v2-pro-low-pure"), alt]
-    assert resolve_channels(cfg, True) == [alt]
-    assert cfg.utility_fast_model == "gemini-3.5-flash-lite" and cfg.embedding_model == ""
+    assert resolve_channels(cfg, True) == [(TAVERN, "pub-key", "deepseek-tavern-v2-pro-low-pure"), alt]
+    assert cfg.utility_fast_model == "claude-haiku-5-5" and cfg.embedding_model == ""
     assert cfg.image_base_url == TAVERN and polaroid_service.image_key(cfg) == "pub-key"
     assert (cfg.image_model, cfg.video_model) == ("nano-banana-2.1", "gk-video-3.5")
     info = client.get("/api/settings").json()
@@ -1204,6 +1204,7 @@ def test_auto_gateway_preserves_stored_profiles(client, monkeypatch):
     monkeypatch.setattr(config, "_intranet_reachable", lambda url: pytest.fail("forced modes must skip probes"))
     assert post(client, "/api/settings", network_mode="intranet")["active_network_profile"] == "intranet"
     assert config.settings().base_url == INTRANET
+    assert resolve_channels(config.settings(), True) == [alt]
     assert post(client, "/api/settings", network_mode="public")["active_network_profile"] == "public"
     assert config.settings().base_url == TAVERN
 
@@ -1213,7 +1214,7 @@ def test_public_switch_does_not_forward_shared_gateway_keys(client):
          public_api_key="pub-key", limitless_api_key="shared-test", rp_limitless_model="alternate",
          image_base_url=INTRANET + "beta", image_api_key="image-test", image_model="gemini-test")
     cfg = config.settings()
-    assert resolve_channels(cfg, True) == [(TAVERN, "pub-key", "alternate")]
+    assert resolve_channels(cfg, True) == [(TAVERN, "pub-key", cfg.public_limitless_model), (TAVERN, "pub-key", "alternate")]
     assert cfg.image_base_url == TAVERN and polaroid_service.image_key(cfg) == "pub-key"
     for url in ("https://public.invalid/v1", "https://deepseektavern.com.invalid/v1"):
         post(client, "/api/settings", public_base_url=url, public_api_key="pub-key")
@@ -1285,11 +1286,11 @@ def test_tavern_rp_and_json(client, monkeypatch, stream, intro):
         assert str(request.url) == TAVERN + "/chat/completions"
         assert request.headers["authorization"] == "Bearer pub-key"
         data = json.loads(request.content)
-        if "response_format" in data:
-            assert data["model"] == "gemini-3.5-flash-lite"
+        if "stream" not in data:
+            assert data["model"] == "claude-haiku-5-5" and "response_format" not in data
             content = ' <THINK>hidden</THINK>\n<Content>```json\n{"content":"晚安"}\n```</Content>'
             return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
-        assert data["model"] == "deepseek-v4-pro" and data["reasoning_effort"] == "minimal"
+        assert data["model"] == "deepseek-tavern-v2-pro-low-pure"
         if data["stream"]:
             frames = "".join("data: " + json.dumps({"choices": [{"delta": {"content": ch}}]}) + "\n\n"
                              for ch in raw)
@@ -1999,7 +2000,8 @@ def test_memory_editor_extraction_consolidation_and_ownership(client, player):
     sheet = r["session"]["memory_sheet"]
     assert "我对花生过敏" in sheet["user_profile"] and "只喝清茶" in sheet["user_profile"]
     assert "揭开线索" in str(sheet["key_events"])
-    assert all(t in str(sheet["items_and_places"]) for t in ("胃药", "露台", "白衬衫"))
+    assert all(t in str(sheet["items_and_places"]) for t in ("胃药", "白衬衫"))
+    assert "场景转移至：露台" not in str(sheet["items_and_places"])
     assert "明天" in str(sheet["open_threads"])
     for _ in range(3):
         result = turn(client, s, "继续说")
@@ -2145,7 +2147,7 @@ def test_dual_gateway_filter_failover_and_explicit_mode(client, monkeypatch, str
     def provider(request):
         data = json.loads(request.content)
         if "response_format" in data:
-            assert request.url.host == "one.invalid" and request.headers["authorization"] == "Bearer first"
+            assert request.url.host == "two.invalid" and request.headers["authorization"] == "Bearer second"
             return httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
         calls.append((str(request.url), request.headers["authorization"], data["model"]))
         blocked = request.url.host == "one.invalid"
@@ -3278,7 +3280,7 @@ def test_proactive_grace_and_cooldown(client, player):
 
 
 @pytest.mark.parametrize("endpoint,body,cost", [
-    ("messages", {"content": "再见"}, 1), ("what-if", {"premise": "雨天"}, 1),
+    ("messages", {"content": "再见"}, 1), ("advance-scene", {}, 1), ("what-if", {"premise": "雨天"}, 1),
     ("proactive-check", {"simulate_minutes": 60}, 1), ("inspiration", {}, 1), ("memory/consolidate", {}, 1),
     ("polaroid", {}, 5), ("/api/characters/compile", {"hook": "雪夜"}, 3),
     ("/api/tts", {"character_id": LU, "text": "再见"}, 1), ("reroll", {}, 1),
@@ -3980,6 +3982,8 @@ def test_guest_free_trial_and_account_migration(client):
         assert ended.status_code == 402
         assert ended.json()["detail"]["code"] == "GUEST_TRIAL_ENDED"
 
+        assert visitor.post(path(s) + "/advance-scene").json()["detail"]["code"] == "GUEST_TRIAL_ENDED"
+
         # Registering while holding the guest token migrates session & bookmarks seamlessly.
         upgraded = post(visitor, "/api/auth/register", username="upgraded_reader", password="password123")
         visitor.cookies.clear()
@@ -4037,3 +4041,195 @@ def test_polaroid_persona_anchor_and_shanghai_stamp():
         persona=PERSONAS[0],
     ))
     assert "counterpart" in prompt and "女" in prompt and "黑色长发" in prompt
+
+
+def test_scene_chapters_and_legacy_cards(client):
+    for c, _ in BUILTINS:
+        chapters = c["scene_chapters"]
+        assert len(chapters) == 4 and len({ch["location"] for ch in chapters}) == 4
+        assert chapters[0]["location"] == c["initial_location"]
+        assert not re.search("第一章|第二章|通关|好感达到", str(chapters))
+        safety.enforce_hard_safety(str(chapters))
+        for i, chapter in enumerate(chapters):
+            assert chapter["index"] == i and len(set(chapter["transition_options"])) == 2
+            assert all(chapter[k] for k in ("title", "location", "goal", "beats_hint"))
+        public = client.get("/api/characters/" + c["id"]).json()["scene_chapters"]
+        assert public == [{k: v for k, v in ch.items() if k != "beats_hint"} for ch in chapters]
+    card = custom_character("custom", "明月", "导入角色", "旧事", "车站")
+    assert len(card.pop("scene_chapters")) == 3
+    card.update(title="第一章：旧事", scene_chapters=None)
+    scenes = default_scene_chapters(card)
+    assert scenes[0]["title"] == "旧事"
+    assert [ch["location"] for ch in scenes] == ["车站", "车站·暗处转场", "夜色私密静处"]
+    assert all(len(ch["transition_options"]) == 2 for ch in scenes)
+
+
+def test_scene_advance_chat_stream_and_rewind(client):
+    s = start(client, PEI)
+    url = path(s) + "/advance-scene"
+    assert s["scene_index"] == s["scene_turn_count"] == 0
+    before = turn(client, s, "看看路引，去渡口")["session"]
+    assert before["scene_turn_count"] == 1 and before["current_location"] == s["current_location"]
+    first = post(client, url, choice=s["transition_options"][0])
+    assert first["user_message"]["role"] == "system_event"
+    assert state.active(first["user_message"])["model_used"] == "scene_transition"
+    one = first["session"]
+    assert one["scene_index"] == 1 and one["scene_turn_count"] == 0
+    assert one["current_location"] == s["next_scene_location"] and one["current_scene_title"] == s["next_scene_title"]
+    assert set(before["triggered_lore_ids"]) <= set(one["triggered_lore_ids"])
+    chat = turn(client, s, "我们抵达了长街。")["session"]
+    assert chat["scene_turn_count"] == 1 and chat["current_location"] == one["current_location"]
+    frames = read_sse(client.post(url, json={"stream": True}))
+    assert frames[-1][0] == "done"
+    second = frames[-1][1]
+    assert "".join(data["content"] for kind, data in frames if kind == "chunk") == state.active(second["assistant_message"])["content"]
+    assert second["session"]["scene_index"] == 2 and second["session"]["scene_turn_count"] == 0
+    assert second["session"]["current_location"] == one["next_scene_location"]
+    assert client.post(url).json()["session"]["scene_index"] == 3
+    continuation = post(client, url, choice="客栈")
+    assert continuation["session"]["current_location"] == "客栈"
+    assert continuation["session"]["current_scene_title"] == "自由续章 · 第 5 幕"
+    for pair, role, expected in [(second, "assistant", chat), (first, "user", before)]:
+        restored = client.delete(path(s) + "/messages/" + pair[role + "_message"]["id"]).json()
+        assert restored["messages"][-1]["role"] == "assistant"
+        for key in ("scene_index", "scene_turn_count", "current_location", "turn_count", "affection", "triggered_lore_ids"):
+            assert restored[key] == expected[key]
+
+
+def test_limitless_scene_prompt_and_guardrails(client):
+    game = Game.load(start(client, XIE)["id"])
+    c, entries = game.character, game.entries
+    s = dict(game.session, limitless_mode=True)
+    prompt = str(build_prompt(c, game.persona, s, game.history, [], entries))
+    assert "本幕场景驻留契约" in prompt and "Limitless 无限制成人文学解禁令" in prompt
+    assert "主动创造私密条件" in prompt and "严格执行 behavior_lock" not in prompt
+    assert "reason" in prompt and "亲密接触可能提高张力却降低信任" not in prompt
+    scene = default_scene_chapters(c)[1]
+    s["triggered_lore_ids"] = [entries[0]["id"]]
+    cut = str(build_prompt(c, game.persona, s, game.history, [], entries, mode="scene_transition",
+                           target_scene=scene, transition_choice="核对笔迹"))
+    assert "此前已发现的线索：" + entries[0]["title"] in cut
+    assert "本幕场景驻留契约" not in cut and all(x in cut for x in ("切幕主线推进指令", scene["beats_hint"], "核对笔迹"))
+    proposal = dict(reason='看穿她袖中路引的私心', affection_delta=-5, trust_delta=-5, location="街道")
+    for session in (s, dict(s, limitless_mode=False, affection=56)):
+        delta = state.advance(session, c, entries, [], "轻轻吻你", proposal)
+        assert delta["trust"] == 0 and delta["affection"] >= 2 and delta["reason"] == proposal["reason"]
+        assert "current_location" not in delta and delta["scene_index"] == 0
+        assert state.advance(session, c, entries, [], "滚", proposal)["trust"] < 0
+    assert state.reaction("看看腿", False, limitless=True)[:3] == (6, 2, 10)
+    assert [v["style"] for v in inspirations(entries, s)] == ["大胆进攻", "暧昧挑逗", "欲擒故纵"]
+
+
+def test_limitless_inspiration_cache_and_json_failover(client, monkeypatch):
+    post(client, "/api/settings", network_mode="public", public_api_key=db.uid("mock"),
+         public_rp_model="standard", public_limitless_model="limitless", limitless_api_key=db.uid("mock"),
+         limitless_base_url="https://other.invalid/v1", rp_limitless_model="backup")
+    s = start(client)
+    url = path(s) + "/inspiration"
+    calls = []
+
+    def provider(req):
+        data = json.loads(req.content)
+        model = data["model"]
+        calls.append((req.url.host, model))
+        if model == "retry":
+            return httpx.Response(400 if "response_format" in data else 503)
+        if model == "claude-haiku-5-5":
+            assert "response_format" not in data
+        else:
+            assert "18+ Limitless" in data["messages"][0]["content"]
+            assert req.extensions["timeout"]["read"] == 18
+        value = json.dumps({"suggestions": ["贴在耳边轻声说出那句约定", "握住你的手与你对视片刻", "轻轻退开一步等你靠近"]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": value}}]})
+
+    mock_gateway(monkeypatch, provider)
+    assert post(client, url)["suggestions"][0]["style"] == "激进直球"
+    assert client.patch(path(s), json={"limitless_mode": True}).status_code == 200
+    for _ in range(2):
+        assert post(client, url)["suggestions"][0]["style"] == "大胆进攻"
+    post(client, "/api/settings", public_limitless_model="retry")
+    assert post(client, url)["suggestions"][0]["style"] == "大胆进攻"
+    assert calls == [("deepseektavern.com", m) for m in ("claude-haiku-5-5", "limitless", "retry", "retry")] + [
+        ("other.invalid", "backup")]
+
+
+def test_scene_only_milestones_and_reroll(client):
+    s = start(client)
+    url = path(s) + "/advance-scene"
+    first = post(client, url, choice="去露台，脱下西装吧。我想和你去冰岛。")
+    assert first["new_diary"]["milestone_tag"] == "stage1_wavering"
+    assert "冰岛" in first["new_diary"]["content"]
+    second = post(client, url, choice="那枚戒指，藏在蓝色行李箱里了吗？")
+    assert second["new_diary"]["milestone_tag"] == "stage2_devotion"
+    assert s["current_location"] != second["session"]["current_location"] in second["new_polaroid"]["location_stamp"]
+    reroll = post(client, path(s) + "/messages/" + second["assistant_message"]["id"] + "/reroll")
+    assert second["session"]["current_location"] in state.active(reroll["message"])["content"]
+    assert reroll["session"]["scene_index"] == reroll["session"]["turn_count"] == 2
+    assert state.active(reroll["message"])["state_delta"] == state.active(second["assistant_message"])["state_delta"]
+    branch = post(client, path(s) + "/what-if", premise="我们抵达了冰岛的黑沙滩。")
+    assert branch["current_location"] == "冰岛的黑沙滩" and branch["scene_index"] == 2
+    assert client.get(path(s)).json()["current_location"] == second["session"]["current_location"]
+
+
+def test_scene_live_wallet_context_and_location_override(client, player, monkeypatch):
+    s = start(player, XIE)
+    before = turn(player, s, "答应我，记得带上那盆薄荷。")["session"]
+    post(client, "/api/settings", api_key=db.uid("mock"), rp_standard_model="regular", rp_limitless_model="other")
+    calls = []
+
+    def provider(req):
+        body = json.loads(req.content)
+        if "stream" not in body:
+            return httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
+        calls.append(body["model"])
+        prompt = str(body["messages"])
+        assert "切幕主线推进指令" in prompt and "那盆薄荷" in prompt
+        assert before["current_mood"] in prompt
+        raw = '灯光落在桌上。<state>{"affection_delta":0,"location":"远方","reason":"如约带上那盆薄荷"}</state>'
+        return httpx.Response(200, json={"choices": [{"message": {"content": raw}}]})
+
+    mock_gateway(monkeypatch, provider)
+    url = path(s) + "/advance-scene"
+    assert client.post(url).status_code == 404
+    assert player.post(url, json={"choice": "x" * 601}).status_code == 422
+    first = post(player, url, choice="听你解释")
+    assert first["session"]["current_location"] == s["next_scene_location"]
+    assert state.active(first["assistant_message"])["state_delta"]["reason"] == "如约带上那盆薄荷"
+    assert player.patch(path(s), json={"limitless_mode": True}).status_code == 200
+    second = post(player, url, choice="继续")
+    assert second["session"]["current_location"] == first["session"]["next_scene_location"]
+    assert calls == ["regular", "other"]
+    assert [r["delta"] for r in balance(player)["ledger"] if r["kind"] == "scene_advance"] == [-2, -1]
+    assert wallet.pricing_sheet()["scene_advance"] == 1 and wallet.pricing_sheet(True)["scene_advance"] == 0
+
+
+def test_all_main_plots_play_without_chat(client):
+    for c, _ in BUILTINS:
+        s = start(client, c["id"])
+        url = path(s) + "/advance-scene"
+        for chapter in c["scene_chapters"][1:]:
+            result = post(client, url)
+            info = result["session"]
+            assert info["scene_index"] == info["turn_count"] == chapter["index"]
+            assert info["scene_turn_count"] == 0
+            assert info["current_location"] == chapter["location"] in state.active(result["assistant_message"])["content"]
+            assert info["current_scene_goal"] == chapter["goal"]
+        assert "自由续章" in info["next_scene_title"]
+
+
+def test_long_chat_keeps_discoveries_across_scene_boundary(client):
+    s = start(client, XIE)
+    first = turn(client, s, "怀表")
+    title = first["newly_triggered_lores"][0]["title"]
+    for i in range(18):
+        latest = turn(client, s, f"第{i}次问好。")["session"]
+    assert latest["scene_turn_count"] == 19 and latest["scene_index"] == 0
+    assert latest["current_location"] == s["current_location"]
+    game = Game.load(s["id"])
+    scene = default_scene_chapters(game.character)[1]
+    prompt = build_prompt(game.character, game.persona, game.session, game.history, [], game.entries,
+                          mode="scene_transition", target_scene=scene)
+    assert "此前已发现的线索：" + title in prompt[0]["content"]
+    cut = post(client, path(s) + "/advance-scene")
+    assert cut["session"]["scene_turn_count"] == 0 and cut["session"]["turn_count"] == 20
+    assert set(latest["triggered_lore_ids"]) <= set(cut["session"]["triggered_lore_ids"])

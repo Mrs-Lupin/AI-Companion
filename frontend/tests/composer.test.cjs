@@ -107,7 +107,7 @@ test("chat pills send once and recover failures without overwriting ScenePlay dr
   assert.deepEqual(sent, [choices[1], choices[0]]);
 });
 
-async function mountStage(t) {
+async function mountStage(t, chat = true, affection = 20) {
   const { window, document, root, jiti, click } = setup(t);
   window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
   const { AppRouterContext } = require("next/dist/shared/lib/app-router-context.shared-runtime");
@@ -118,15 +118,18 @@ async function mountStage(t) {
   });
   const opening = message(1, "assistant", "你想问什么？");
   const saved = { id: "s", character_id: "c", messages: [opening], turn_count: 0,
+    current_location: "诏狱", scene_index: 0, scene_turn_count: 0, next_scene_title: "风雪",
+    transition_options: ["走侧门", "接路引"], affection, trust: 10, triggered_lore_ids: [],
     pinned_memories: [], diaries: [], moments: [] };
   t.mock.method(api, "authMe", async () => ({ authenticated: true, user: { id: "player" } }));
   t.mock.method(api, "settings", async () => ({}));
-  t.mock.method(api, "profile", async () => ({ id: "c", name: "裴烬雪", avatar_svg: "" }));
+  t.mock.method(api, "profile", async () => ({ id: "c", name: "裴烬雪", title: "红烛", initial_location: "诏狱", lorebook: [], avatar_svg: "" }));
   t.mock.method(api, "session", async () => structuredClone(saved));
   const turn = t.mock.method(api, "turn", (_id, _text, _chunk, signal) =>
     new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason))));
   await React.act(async () => root.render(React.createElement(AppRouterContext.Provider, { value: {} },
     React.createElement(Stage, { id: saved.id }))));
+  if (chat) await click(".scene-stay");
   return { window, document, click, api, turn, saved, message, input: document.querySelector("textarea") };
 }
 
@@ -245,4 +248,55 @@ test("Story suppresses bystander TTS buttons and formats player *action* segment
   assert.ok(actionEm);
   assert.equal(actionEm.textContent, "推开酒杯");
   assert.equal(document.querySelector(".mine").textContent, "推开酒杯 我不喝青桃酒。");
+});
+
+test("Stage folds chat, locks the current scene and transitions with the selected choice", async (t) => {
+  const { window, click, document, api, saved, message, turn } = await mountStage(t, false);
+  assert.equal(document.querySelector(".compliance").textContent, "虚构剧情 · 所有角色均设定为 18 周岁以上成年人");
+  assert.equal(document.querySelector("textarea"), null);
+  assert.match(document.querySelector(".scene-stay").textContent, /留在本幕自由聊天/);
+  await click(".scene-stay");
+  assert.ok(document.querySelector("textarea"));
+  assert.match(document.querySelector(".scene-lock").textContent, /诏狱/);
+  const chat = { ...saved, scene_turn_count: 1, turn_count: 1, affection: 26, trust: 13 };
+  const reply = message(3, "assistant", "拿好路引。");
+  reply.variants[0].state_delta = { reason: "看穿她袖中路引的私心" };
+  turn.mock.mockImplementation(async () => ({
+    session: chat, newly_triggered_lores: [], user_message: message(2, "user", choices[0]), assistant_message: reply,
+  }));
+  await click(".chat-choice");
+  assert.match(document.querySelector(".toast").textContent, /好感 \+6 · 信任 \+3（看穿她袖中路引的私心）/);
+  await click(".scene-exit");
+  assert.equal(document.querySelector("textarea"), null);
+  assert.equal(document.querySelector(".scene-chat-fold details").open, false);
+  await click(".scene-chat-fold summary");
+  await React.act(async () => document.querySelector(".scene-chat-fold details").dispatchEvent(new window.Event("toggle")));
+  assert.equal(document.querySelector(".scene-chat-fold details").open, true);
+  assert.equal(document.querySelector(".scene-chat-fold .mine").textContent, choices[0]);
+  const advance = t.mock.method(api, "advanceScene", async () => ({
+    session: { ...chat, scene_index: 1, scene_turn_count: 0, current_scene_title: "风雪", current_location: "侧门" },
+    newly_triggered_lores: [], user_message: message(4, "system_event", "【第 2 幕 · 风雪】"),
+    assistant_message: message(5, "assistant", "门外大雪。"),
+  }));
+  await click(".scene-options button");
+  assert.deepEqual(advance.mock.calls[0].arguments.slice(0, 2), ["s", "走侧门"]);
+  assert.equal(document.querySelectorAll(".scene-chapter").length, 2);
+  assert.match(document.querySelector(".toast").textContent, /已进入第 2 幕/);
+  await click(".scene-modes button:nth-child(2)");
+  assert.doesNotMatch(document.querySelector(".scroll").textContent, /拿好路引/);
+  assert.match(document.querySelector(".scroll").textContent, /门外大雪/);
+});
+
+test("Direct scene advance at maximum affection still explains trust changes", async (t) => {
+  const { click, document, api, saved, message } = await mountStage(t, false, 100);
+  const reply = message(3, "assistant", "雪停了。");
+  reply.variants[0].state_delta = { reason: "守住两人之间的承诺" };
+  const advance = t.mock.method(api, "advanceScene", async () => ({
+    session: { ...saved, scene_index: 1, current_scene_title: "风雪", current_location: "侧门", trust: 11 },
+    newly_triggered_lores: [], user_message: message(2, "system_event", "【第 2 幕 · 风雪】"),
+    assistant_message: reply,
+  }));
+  await click(".scene-transition.direct");
+  assert.equal(advance.mock.calls[0].arguments[1], undefined);
+  assert.match(document.querySelector(".toast").textContent, /好感度已满 \(100 MAX\) · 信任 \+1（守住两人之间的承诺）/);
 });

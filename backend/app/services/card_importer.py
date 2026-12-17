@@ -6,7 +6,7 @@ from io import BytesIO
 from PIL import Image
 
 from .. import config, db
-from ..seed_data import custom_character, lore, story_title
+from ..seed_data import custom_character, default_scene_chapters, lore, story_title
 
 MAX_UPLOAD = 8 * 1024 * 1024
 
@@ -96,4 +96,5 @@ def parse_card(filename, raw):
         with dest.open("xb") as output:
             portrait.save(output, format="PNG")
         character["avatar_url"] = f"/api/uploads/{dest.name}"
+    character["scene_chapters"] = default_scene_chapters(dict(character, scene_chapters=None))
     return character, book

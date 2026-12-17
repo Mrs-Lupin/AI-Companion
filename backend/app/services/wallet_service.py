@@ -12,7 +12,7 @@ DAILY_CHECKIN_REGULAR = 25
 DAILY_CHECKIN_VIP = 50
 SHANGHAI_TZ = timezone(timedelta(hours=8))
 ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
-RP = ("rp_turn", "reroll", "branch", "proactive")
+RP = ("rp_turn", "scene_advance", "reroll", "branch", "proactive")
 BASE_COSTS = dict.fromkeys((*RP, "inspiration", "memory_consolidate", "tts"), 1)
 BASE_COSTS.update(story_compiler=3, polaroid=5, video=20)
 

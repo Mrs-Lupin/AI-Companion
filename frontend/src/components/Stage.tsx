@@ -23,6 +23,7 @@ import {
   Camera,
   X,
 } from "lucide-react";
+import { active } from "@/lib/types";
 import { useWallet } from "./WalletModal";
 import { api, assetUrl, walletDirty, ApiError, playUrl, reason, syncLegacyBookmarks, watchAccount } from "@/lib/api";
 import type {
@@ -195,6 +196,32 @@ function usePhotoVideo(src: string | undefined, covered: boolean) {
   return frame;
 }
 
+function SceneDirectorBar({ s, c, chatting, busy, enter, exit }: Game & {
+  chatting: boolean; busy: boolean; enter: () => void; exit: () => void;
+}) {
+  const number = (s.scene_index ?? 0) + 1;
+  const goal = s.current_scene_goal || c.chapter_goal;
+  return (
+    <header className="scene-director-bar" aria-label="主线幕景台">
+      <div>
+        <div className="scene-heading">
+          <span>第 {number} / {Math.max(c.scene_chapters?.length || 4, number)} 幕</span>
+          <strong>{s.current_scene_title || s.current_location}</strong>
+          <span>📍 {s.current_location}</span>
+        </div>
+        <p className="truncate" title={goal}>{goal}</p>
+      </div>
+      <div className="scene-modes">
+        <button disabled={busy} aria-pressed={!chatting} onClick={exit}>🎬 主线幕景</button>
+        <button disabled={busy} aria-pressed={chatting} onClick={enter}>
+          💬 本幕自由闲聊 <b>{s.scene_turn_count ?? 0}</b>
+        </button>
+        {chatting && <button disabled={busy} onClick={exit}>退出闲聊 · 推进下一幕 →</button>}
+      </div>
+    </header>
+  );
+}
+
 function Player({
   initial,
   initialSettings,
@@ -217,6 +244,16 @@ function Player({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState<{ messages: string[]; diary?: string }>();
+  const [inSceneChat, setInSceneChat] = useState(false);
+  const [transitionOpen, setTransitionOpen] = useState(false);
+  function enterChat() {
+    setTransitionOpen(false);
+    setInSceneChat(true);
+  }
+  function exitChat() {
+    setInSceneChat(false);
+    setTransitionOpen(true);
+  }
   const [pending, setPending] = useState("");
   const [statusLabel, setStatusLabel] = useState("");
   const [branchPoint, setBranchPoint] = useState<string>();
@@ -520,19 +557,39 @@ function Player({
     setPartial("");
     setStatusLabel("");
   }
-  async function send(text: string) {
+  function send(text: string) {
+    return playTurn(text, false);
+  }
+  function advanceScene(choice?: string) {
+    return playTurn(choice || "", true);
+  }
+  async function playTurn(text: string, advancing: boolean) {
     let stopped = false;
     const ok = await run(async () => {
       const ctrl = new AbortController();
       controller.current = ctrl;
-      setPending(text);
+      setPending(text || "切换至下一幕场景");
+      if (advancing) setStatusLabel("正在切换场景与铺陈下一幕…");
       setPartial("");
       try {
-        const t = await api.turn(s.id, text, (chunk) => {
+        const append = (chunk: string) => {
           setStatusLabel("");
           setPartial((v) => v + chunk);
-        }, ctrl.signal, setStatusLabel);
+        };
+        const t = advancing
+          ? await api.advanceScene(s.id, text || undefined, append, ctrl.signal, setStatusLabel)
+          : await api.turn(s.id, text, append, ctrl.signal, setStatusLabel);
         const delta = t.session.affection - s.affection;
+        const trust = t.session.trust - s.trust;
+        const reason = active(t.assistant_message).state_delta?.reason;
+        const signed = (value: number) => (value > 0 ? "+" : "") + value;
+        const score = (s.affection >= 100 && delta === 0 ? "好感度已满 (100 MAX)" : "好感 " + signed(delta))
+          + (trust ? " · 信任 " + signed(trust) : "")
+          + (typeof reason === "string" && reason ? "（" + reason + "）" : "");
+        if (advancing) {
+          setInSceneChat(false);
+          setTransitionOpen(false);
+        }
         // A done frame contains SessionInfo, not the nested collections of a full session.
         const ids = new Set(t.session.triggered_lore_ids);
         const fresh = t.newly_triggered_lores.filter((hit) =>
@@ -557,7 +614,8 @@ function Player({
         notify(
           [
             ...fresh.map((l) => "解锁隐藏线索：【" + l.title + "】"),
-            "好感度 " + (delta > 0 ? "+" : "") + delta,
+            ...(advancing ? ["✦ 已进入第 " + ((updated.scene_index ?? 0) + 1) + " 幕：【" + updated.current_scene_title + "】"] : []),
+            score,
           ],
           t.new_diary?.title,
         );
@@ -565,7 +623,9 @@ function Player({
         // A late stop can race a committed done frame. Reconcile before allowing another send.
         const saved = await load(s.id);
         applySnapshot(saved);
-        if (saved.s.turn_count > s.turn_count && saved.s.messages.at(-2)?.variants[0]?.content === text) {
+        if (saved.s.turn_count > s.turn_count && (advancing
+          ? saved.s.scene_index === (s.scene_index ?? 0) + 1
+          : saved.s.messages.at(-2)?.variants[0]?.content === text)) {
           if (saved.s.diaries.length > s.diaries.length) notify([], saved.s.diaries.at(-1)?.title);
           return;
         }
@@ -908,7 +968,8 @@ function Player({
             </button>
           )}
           <section className="chat glass">
-            <p className="compliance">虚构剧情 · 所有角色均设定为 18 周岁以上成年人 · 平台保留服务运行日志以保障体验</p>
+            <p className="compliance">虚构剧情 · 所有角色均设定为 18 周岁以上成年人</p>
+            <SceneDirectorBar s={s} c={c} chatting={inSceneChat} busy={busy} enter={enterChat} exit={exitChat} />
             <details className="summary">
               <summary>
                 <Eye />
@@ -924,7 +985,11 @@ function Player({
               </div>
             </details>
             <Story
-              key={String(scene)}
+              key={String(scene) + ":" + inSceneChat}
+              inSceneChat={inSceneChat}
+              onEnterSceneChat={enterChat}
+              firstTitle={c.scene_chapters?.[0]?.title || c.title}
+              initialLocation={c.initial_location}
               voice={voice}
               session={s}
               pending={pending}
@@ -946,6 +1011,12 @@ function Player({
               <OfflineBanner chat readOnly={!isAdmin} busy={busy} open={() => show("settings")} />
             )}
             <Composer
+              key={s.id + ":" + (s.scene_index ?? 0)}
+              inSceneChat={inSceneChat}
+              transitionOpen={transitionOpen}
+              onEnterChat={enterChat}
+              onExitChat={exitChat}
+              onAdvanceScene={advanceScene}
               s={s}
               busy={busy}
               pending={!!pending}

@@ -8,6 +8,7 @@ from time import perf_counter
 import httpx
 from fastapi import HTTPException
 
+from ..config import _is_tavern_url
 from ..seed_data import LORE_ALTERNATIVES
 from ..services.tts_service import is_female
 from ..services.telemetry_service import estimate_tokens, record_event
@@ -262,6 +263,19 @@ class SmartDramaFallback:
         return render(f'*{lead}*\n\n{c["first_message"]}', c, persona)
 
     @staticmethod
+    def transition(character, state, target, choice, angle=0):
+        name = character["name"]
+        shot = (target["index"] + angle) % 3
+        cue = ("光影一晃", "脚步声忽然停了", "一阵风擦过耳边")[shot]
+        line = ("这一次，我想先听你说。", "你也发现了，对不对？", "有件事，我一直没敢告诉你。")[shot]
+        echo = f"「{fragment(choice)}」" if choice else "上一刻未尽的话音"
+        beat = target["beats_hint"] if character.get("is_builtin") and not target.get("continuation") else (
+            f"{name}低下头，摊开的掌心里有几道深深的指甲印。")
+        return (f'*{target["location"]}。{cue}，{name}在离你一步远的地方停住。'
+                f'{echo}还在耳畔，神色依然{state["current_mood"]}。*\n\n'
+                f'*{beat}*\n\n"{line}"')
+
+    @staticmethod
     def respond(character, persona, state, text, hits, stage, angle=0, twist=False):
         who = _pronoun(character)
         name = character["name"]
@@ -330,12 +344,17 @@ def resolve_channels(cfg, limitless: bool) -> list[tuple[str, str, str]]:
     same = secondary.rstrip("/") == primary.rstrip("/")
     key = cfg.limitless_api_key or (cfg.api_key if same else "")
     alternate = (secondary, key, cfg.rp_limitless_model)
-    if limitless:
+    tavern = _is_tavern_url(primary) and cfg.api_key
+    tavern_model = (getattr(cfg, "public_limitless_model", "") or "").strip()
+    if limitless and not tavern:
         if not same and not key:
             raise HTTPException(422, "已配置独立 Limitless 服务地址，请先在设置中填写对应的 Limitless API Key")
         return [alternate] if key else []
-    channels = [(primary, cfg.api_key, cfg.rp_standard_model)] if cfg.api_key else []
-    if key and (not same or cfg.rp_limitless_model != cfg.rp_standard_model):
+    model = (tavern_model or cfg.rp_standard_model) if limitless else cfg.rp_standard_model
+    channels = [(primary, cfg.api_key, model)] if cfg.api_key else []
+    if tavern and tavern_model and tavern_model != model:
+        channels.append((primary, cfg.api_key, tavern_model))
+    if key and (not same or cfg.rp_limitless_model not in {m for _, _, m in channels}):
         channels.append(alternate)
     return channels
 
@@ -415,32 +434,37 @@ class LLMRouter:
                      limitless_mode=limitless, error_detail=error)
 
     async def json_completion(self, instruction, data, *, strict=False, timeout: float = 65.0,
-                              max_tokens: int | None = None, fast_only: bool = False):
-        if not self.config.api_key:
+                              max_tokens: int | None = None, fast_only: bool = False, limitless: bool = False):
+        cfg = self.config
+        if limitless:
+            candidates = resolve_channels(cfg, limitless=True)
+        elif cfg.api_key:
+            models = dict.fromkeys((cfg.utility_fast_model.strip(), cfg.rp_standard_model.strip()))
+            candidates = [(cfg.base_url, cfg.api_key, m) for m in models if m]
+        else:
             return None
-        fast = self.config.utility_fast_model.strip()
-        standard = self.config.rp_standard_model.strip()
-        candidates = [fast or standard]
-        if standard and standard != candidates[0]:
-            candidates.append(standard)
-        for model in candidates:
+        for index, (base_url, api_key, model) in enumerate(candidates):
             started = perf_counter()
             self.usage, raw, prompt_tokens = {}, "", 0
             try:
                 messages = [{"role": "system", "content": instruction},
                             {"role": "user", "content": json.dumps(data, ensure_ascii=False)}]
                 prompt_tokens = estimate_tokens(messages)
-                payload = {**model_options(model), "response_format": {"type": "json_object"}, "messages": messages}
+                payload = {**model_options(model), "messages": messages}
+                if not model.lower().split("/")[-1].startswith("claude-") and "openrouter" not in base_url.lower():
+                    payload["response_format"] = {"type": "json_object"}
                 if max_tokens is not None:
                     payload["max_tokens"] = max_tokens
-                async with self._client(timeout=timeout) as client:
+                async with self._client(base_url, api_key, timeout=timeout) as client:
                     res = await client.post("chat/completions", json=payload)
+                    if res.status_code == 400 and payload.pop("response_format", None):
+                        res = await client.post("chat/completions", json=payload)
                     res.raise_for_status()
                     body = res.json()
                     self.usage = body.get("usage")
                     raw = body["choices"][0]["message"]["content"] or ""
                     obj = _parse_json_object(raw)
-                self._record(self.config.base_url, model, "ok", started, prompt_tokens, raw, utility=True)
+                self._record(base_url, model, "ok", started, prompt_tokens, raw, utility=True, limitless=limitless)
                 return obj
             except PROVIDER_ERRORS as exc:
                 fatal = strict and isinstance(exc, (httpx.HTTPError, httpx.InvalidURL, UnicodeEncodeError))
@@ -448,10 +472,10 @@ class LLMRouter:
                 transient = isinstance(exc, httpx.TimeoutException) or (
                     isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {429, 500, 502, 503, 504}
                 )
-                if model != candidates[-1] and (transient if fast_only else not fatal):
+                if index + 1 < len(candidates) and (limitless or (transient if fast_only else not fatal)):
                     continue
-                self._record(self.config.base_url, model, "error", started, prompt_tokens, raw,
-                             error=provider_reason(exc), utility=True)
+                self._record(base_url, model, "error", started, prompt_tokens, raw,
+                             error=provider_reason(exc), utility=True, limitless=limitless)
                 if fatal:
                     raise provider_failure(exc) from exc
                 break
