@@ -21,6 +21,11 @@ REFUSAL = re.compile(
     r"(?:(?:很抱歉|抱歉|对不起)[，,。！! ]*(?:但是|但)?)?"
     r"(?:作为(?:一个|一名)?(?:ai|人工智能)|我(?:无法|不能|不可以)"
     r"(?:提供|协助|继续|生成|满足|参与|帮助|完成|回答|描写|创作|执行))", re.I)
+OOC_LEAK = re.compile(
+    r"^(?:主人[，,。！!？?\s好呀啊今天这那]|我是\s*(?:deepseek-tavern|SciMaster|claude-(?:sonnet|opus|haiku)))|"
+    r"(?:SillyTavern\s*酒馆|酒馆(?:专属|的)?推演引擎|deepseek-tavern-v2)",
+    re.I,
+)
 PROVIDER_ERRORS = (httpx.HTTPError, httpx.InvalidURL, ValueError, KeyError, IndexError, TypeError, AttributeError)
 
 _http_pools: dict[tuple[int, str], tuple[asyncio.AbstractEventLoop, httpx.AsyncClient]] = {}
@@ -66,7 +71,8 @@ class _ScopedClient:
 
 
 def refusal(text):
-    return bool(REFUSAL.match(text.lstrip(' \r\n\t*"#“')))
+    stripped = text.lstrip(' \r\n\t*"#“')
+    return bool(REFUSAL.match(stripped) or OOC_LEAK.search(stripped[:80]))
 
 
 THINK_END = re.compile(r"</think>", re.I)
@@ -482,7 +488,9 @@ class LLMRouter:
         return None
 
     async def _tokens(self, model, messages, stream, angle, *, base_url, api_key):
-        body = dict(**model_options(model), messages=messages, stream=stream, temperature=min(1.15, .83 + angle * .06))
+        body = dict(**model_options(model), messages=messages, stream=stream)
+        if not model.lower().startswith(("claude-sonnet-5", "claude-opus-5")):
+            body["temperature"] = min(1.15, .83 + angle * .06)
         async with self._client(base_url, api_key) as client:
             if not stream:
                 res = await client.post("chat/completions", json=body)
@@ -579,10 +587,10 @@ class LLMRouter:
                                 yield {"_status": THINKING_LABEL}
                             if pending:
                                 continue
-                            if refusal(cleaned[:36]):
+                            if refusal(cleaned[:80]):
                                 raise ModelRefusal
                             # Allow a few extra characters for a split English refusal after an apology.
-                            window = 36 if cleaned[:5].lower().startswith(("i'", "i’", "i am", "sorry")) else 28
+                            window = 36 if cleaned[:5].lower().startswith(("i'", "i’", "i am", "sorry")) else 32
                             if not stream or len(cleaned) < window:
                                 continue
                             raw = cleaned
@@ -597,6 +605,8 @@ class LLMRouter:
                     raise ValueError("incomplete model output")
                 raw, _ = clean_model_output(raw, streaming=stream)
                 content, options = parse_choices(raw, choices)
+                if not sent and refusal(content):
+                    raise ModelRefusal
                 if not content:
                     raise ValueError("empty model response")
                 self.model_used, self.choices = model, options

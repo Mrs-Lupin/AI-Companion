@@ -817,12 +817,12 @@ def test_action_and_pain_offline(client):
 
 
 def test_no_line_buffer_or_metadata_leak(monkeypatch):
-    first = "窗外雨声渐密。" * 4
-    assert len(first) == 28
+    first = "窗外的雨声渐密。" * 4
+    assert len(first) == 32
     seen = []
 
     async def tokens(*args, **channel):
-        for part in [first[:10], first[10:], "他", "说", "话", "时，", "1 < 2。", "\n<", "sta",
+        for part in [first[:-1], first[-1:], "他", "说", "话", "时，", "1 < 2。", "\n<", "sta",
                      'te>{"mood":"动摇"}</state>\n<ch', 'oices>["甲","乙","丙"]</choices>']:
             seen.append(part)
             yield part
@@ -1217,6 +1217,22 @@ def test_deployment_mode_overrides_only_saved_auto(monkeypatch, deployment, over
     assert config.settings().base_url == urls[override]
 
 
+def test_tavern_public_model_migration():
+    legacy = dict(public_rp_model="deepseek-tavern-v2-pro-ooc",
+                  public_limitless_model=" glm-tavern-pro-v2-beta ",
+                  public_utility_model="deepseek-tavern-v2-pro-low-pure")
+    config.SETTINGS_PATH.write_text(json.dumps(legacy), encoding="utf-8")
+    cfg = config.raw_settings()
+    assert cfg.public_rp_model == cfg.public_limitless_model == "claude-fable-5"
+    assert cfg.public_utility_model == "claude-haiku-5-5"
+
+    expected = dict(public_rp_model="claude-fable-5", public_limitless_model="claude-fable-5",
+                    public_utility_model="claude-haiku-5-5")
+    assert config.scoped_credentials(cfg, legacy, testing=True) == expected
+    config.save_settings(legacy)
+    assert json.loads(config.SETTINGS_PATH.read_text(encoding="utf-8")) == expected
+
+
 def test_auto_gateway_preserves_stored_profiles(client, monkeypatch):
     reachable = True
     monkeypatch.setattr(config, "_intranet_reachable", lambda url: reachable)
@@ -1230,8 +1246,8 @@ def test_auto_gateway_preserves_stored_profiles(client, monkeypatch):
     post(client, "/api/settings", video_audio=False)
     reachable = False
     cfg = config.settings()
-    assert resolve_channels(cfg, False) == [(TAVERN, "pub-key", "deepseek-tavern-v2-pro-ooc"), alt]
-    assert resolve_channels(cfg, True) == [(TAVERN, "pub-key", "deepseek-tavern-v2-pro-ooc"), alt]
+    assert resolve_channels(cfg, False) == [(TAVERN, "pub-key", "claude-fable-5"), alt]
+    assert resolve_channels(cfg, True) == [(TAVERN, "pub-key", "claude-fable-5"), alt]
     assert cfg.utility_fast_model == "claude-haiku-5-5" and cfg.embedding_model == ""
     assert cfg.image_base_url == TAVERN and polaroid_service.image_key(cfg) == "pub-key"
     assert (cfg.image_model, cfg.video_model) == ("nano-banana-2.1", "gk-video-3.5")
@@ -1331,7 +1347,8 @@ def test_tavern_rp_and_json(client, monkeypatch, stream, intro):
             assert data["model"] == "claude-haiku-5-5" and "response_format" not in data
             content = ' <THINK>hidden</THINK>\n<Content>```json\n{"content":"晚安"}\n```</Content>'
             return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
-        assert data["model"] == "deepseek-tavern-v2-pro-ooc"
+        assert data["model"] == "claude-fable-5"
+        assert data["temperature"] == pytest.approx(.83)
         if data["stream"]:
             frames = "".join("data: " + json.dumps({"choices": [{"delta": {"content": ch}}]}) + "\n\n"
                              for ch in raw)
@@ -1354,6 +1371,53 @@ def test_tavern_rp_and_json(client, monkeypatch, stream, intro):
         result = res.json()
     assert state.active(result["assistant_message"])["content"] == expected
     assert state.active(client.get(path(s)).json()["messages"][-1])["content"] == expected
+
+
+def test_tavern_ooc_prefix_markers():
+    for opening in (' *“主人，听我说。', '我是 SciMaster', '我是 Claude-Sonnet-5',
+                    '欢迎来到 SillyTavern 酒馆', '这里是酒馆专属推演引擎'):
+        assert llm_router.refusal(opening)
+    assert not llm_router.refusal("*主人公在酒馆门口停住了。*")
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("question,leak,backup", [
+    ("你好", "主人好。\n\n这一轮我先把话头收住", "claude-sonnet-5"),
+    ("你是deepseek还是AI？", "我是 deepseek-tavern-v2-pro，SillyTavern 酒馆专属推演引擎", "claude-opus-5-1"),
+])
+def test_tavern_ooc_failover_before_first_chunk(client, monkeypatch, stream, question, leak, backup):
+    post(client, "/api/settings", network_mode="public", base_url=INTRANET, public_api_key="pub-key",
+         limitless_base_url="https://backup.invalid/v1", limitless_api_key="alt-key", rp_limitless_model=backup)
+    calls = []
+    prose = "雨停了。"
+
+    def provider(request):
+        body = json.loads(request.content)
+        calls.append((request.url.host, body["model"]))
+        if body["model"] == backup:
+            assert "temperature" not in body
+            reply = prose
+        else:
+            reply = leak
+        if stream:
+            frames = "".join("data: " + json.dumps({"choices": [{"delta": {"content": ch}}]}) + "\n\n"
+                             for ch in reply)
+            return httpx.Response(200, text=frames + "data: [DONE]\n\n")
+        return httpx.Response(200, json={"choices": [{"message": {"content": reply}}]})
+
+    mock_gateway(monkeypatch, provider)
+    s = start(client)
+    res = client.post(path(s) + "/messages", json={"content": question, "stream": stream})
+    if stream:
+        events = read_sse(res)
+        assert events[:-1] == [("chunk", {"content": prose})]
+        assert events[-1][0] == "done"
+        result = events[-1][1]
+    else:
+        result = res.json()
+    assert calls == [("deepseektavern.com", "claude-fable-5"), ("backup.invalid", backup)]
+    reply = state.active(result["assistant_message"])
+    assert reply["content"] == prose and reply["model_used"] == backup
 
 
 def test_tavern_partial_wrappers_and_truncated_reasoning(monkeypatch):

@@ -15,7 +15,19 @@ ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data"
 _lock = Lock()
 _NETWORK_MODES = ("auto", "intranet", "public")
-_DEFAULT_TAVERN_MODEL = "deepseek-tavern-v2-pro-ooc"
+_DEFAULT_TAVERN_MODEL = "claude-fable-5"
+_PUBLIC_MODEL_FIELDS = ("public_rp_model", "public_limitless_model", "public_utility_model")
+_POISONED_TAVERN_MODELS = frozenset({
+    "deepseek-tavern-v2-pro",
+    "deepseek-tavern-v2-pro-low",
+    "deepseek-tavern-v2-pro-low-ooc",
+    "deepseek-tavern-v2-pro-low-pure",
+    "deepseek-tavern-v2-pro-ooc",
+    "deepseek-tavern-v2-pro-xhigh",
+    "deepseek-tavern-v2-pro-xhigh-ooc",
+    "glm-tavern-pro-v2-beta",
+    "glm-tavern-pro-v2-xhigh-beta",
+})
 _INTRANET_SUFFIXES = (".qima-inc.com", ".internal", ".local", ".corp", ".lan")
 _probe_cache: dict[tuple[str, int], tuple[float, bool]] = {}
 _probe_lock = Lock()
@@ -149,6 +161,12 @@ def resolve_network_profile(s: Settings) -> Literal["intranet", "public"]:
     return "intranet"
 
 
+def _clean_public_model(field: str, value: str) -> str:
+    if value.strip() in _POISONED_TAVERN_MODELS:
+        return "claude-haiku-5-5" if field == "public_utility_model" else _DEFAULT_TAVERN_MODEL
+    return value
+
+
 def raw_settings() -> Settings:
     env = _env()
     values = asdict(Settings())
@@ -157,6 +175,8 @@ def raw_settings() -> Settings:
         values[name] = env.get("TIPSY_" + key) or env.get(key) or env.get("OPENAI_" + key) or default
     stored = _runtime()
     values.update(stored)
+    for field in _PUBLIC_MODEL_FIELDS:
+        values[field] = _clean_public_model(field, values[field])
     if stored.get("network_mode", "auto") == "auto" and env.get("TIPSY_NETWORK_MODE") in ("public", "intranet"):
         values["network_mode"] = env["TIPSY_NETWORK_MODE"]
     if values["network_mode"] not in _NETWORK_MODES:
@@ -201,6 +221,9 @@ def settings() -> Settings:
 def scoped_credentials(current, changes, *, testing=False):
     """Apply the same endpoint boundaries to temporary tests and persisted keys."""
     changes = changes.copy()
+    for field in _PUBLIC_MODEL_FIELDS:
+        if isinstance(changes.get(field), str):
+            changes[field] = _clean_public_model(field, changes[field])
     for prefix in ("", "public_", "limitless_", "image_"):
         url, key = prefix + "base_url", prefix + "api_key"
         if changes.get(key, "").startswith("****"):
