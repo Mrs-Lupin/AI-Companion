@@ -41,7 +41,8 @@ def pacing_directive(character, session, history, entries, hits) -> str:
 
 def build_prompt(character, persona, session, history, hits, entries, angle=0, recalled_chunks=(), *,
                  mode: Literal["in_scene_chat", "scene_transition"] = "in_scene_chat",
-                 target_scene: dict | None = None, transition_choice: str | None = None):
+                 target_scene: dict | None = None, transition_choice: str | None = None,
+                 next_scene: dict | None = None):
     c, p, s = character, persona, session
     older = history[:-RECENT_PROMPT_WINDOW]
     recent_summary = s.get("rolling_summary", "")
@@ -111,10 +112,14 @@ def build_prompt(character, persona, session, history, hits, entries, angle=0, r
     elif history and history[-1]["role"] == "system_event" and active(history[-1]).get("model_used") == "event":
         boundary = "演绎平行设定的开场。仅在设定明确改变地点时更新 location，不推进主线幕次。"
     else:
+        choice_hint = "<choices> 给出三个留在当前场景内继续互动、追问或升温的选项。"
+        if next_scene and s.get("scene_turn_count", 0) >= 1:
+            choice_hint = (f"<choices> 第1、2项给出留在「{s['current_location']}」继续互动、追问或升温的行动；"
+                           f"第3项自然写出动身前往「{next_scene['location']}」（推进至：{next_scene['title']}）的转场行动与台词，不加任何括号标签。")
         boundary = f"""【本幕场景驻留契约（自由闲聊辅助模式）】
 严格驻留在「{s['current_location']}」与当下时间切片。禁止自行跨场景切换地图，<state> 的 location 必须保持为「{s['current_location']}」。
 禁止复读主线台词、催促离开或跳时。用光影、物件与距离接住聊天、情感博弈、细节探索和亲密动作。
-不要重复前两轮的道具动作。<choices> 给出三个留在当前场景内继续互动、追问或升温的选项。
+不要重复前两轮的道具动作。{choice_hint}
 {pacing_directive(c, s, history, entries, hits)}"""
     if s.get("limitless_mode"):
         behavior = f"""【Limitless 无限制成人文学解禁令（18+ 已开启）】
@@ -122,8 +127,9 @@ def build_prompt(character, persona, session, history, hits, entries, angle=0, r
 若有旁人、单向玻璃监听或门外耳目，双方有意亲近时主动创造私密条件，掐断监听、落锁拉拢帷幕、靠近视线死角或屏退左右。
 严禁以隔墙有人、校规、公事或身份为由训斥玩家、中断互动或倒扣好感。
 正面、直白、细腻描写双方自愿的成年人之间的欲望拉扯、呼吸失控、衣衫凌乱与身体交融，保留克制与沦陷的反差，不敷衍跳帧。
-仅限成年人，尊重明确拒绝，禁止未成年与现实违法犯罪教唆。
-<choices> 贴合当下尺度，分别给出大胆升温与肢体交融、耳畔挑逗与主导权争夺、温柔缠绵与深挖真心。"""
+仅限成年人，尊重明确拒绝，禁止未成年与现实违法犯罪教唆。"""
+        if not next_scene or s.get("scene_turn_count", 0) < 1:
+            behavior += "\n<choices> 贴合当下尺度，分别给出大胆升温与肢体交融、耳畔挑逗与主导权争夺、温柔缠绵与深挖真心。"
     else:
         behavior = f"""严格执行 behavior_lock：{lock['behavior_lock']}
 先接住玩家最新的动作与话外音。角色有自己的骄傲、防备、欲念和脾气，能拒绝、后退、反问或主动靠近。

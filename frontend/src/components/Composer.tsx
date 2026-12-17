@@ -8,7 +8,6 @@ import {
   Pin,
   BookHeart,
   Clapperboard,
-  MessagesSquare,
   Plus,
   ArrowUp,
   Square,
@@ -28,20 +27,18 @@ const features = [
   ["phone", "小手机", Smartphone, ""],
   ["snap", "拍立得", Camera, "💎5"],
   ["video", "动态影像", Film, "💎20"],
-  ["branch", "如果", GitBranch, "💎1"],
   ["diary", "私密手记", BookHeart, ""],
   ["album", "回忆相册", Images, ""],
+  ["persona", "玩家角色卡", ContactRound, ""],
+  ["pins", "已置顶记忆", Pin, ""],
+  ["scene_toggle", "全屏沉浸布局", Clapperboard, ""],
+  ["branch", "如果 · 分支", GitBranch, "💎1"],
   ["memory", "记忆档案", Brain, ""],
   ["timeskip", "时光流逝", Clock, "💎1"],
   ["fresh", "开启新局", RotateCcw, ""],
 ] as const;
-export type Tool = (typeof features)[number][0] | "persona" | "pins";
+export type Tool = Exclude<(typeof features)[number][0], "scene_toggle">;
 interface Props {
-  inSceneChat?: boolean;
-  transitionOpen?: boolean;
-  onEnterChat?: () => void;
-  onExitChat?: () => void;
-  onAdvanceScene?: (choice?: string) => Promise<boolean> | void;
   s: Session;
   busy: boolean;
   pending: boolean;
@@ -53,7 +50,6 @@ interface Props {
 }
 export function Composer({
   s, busy, pending, stop, open, toggle, inspire, send,
-  inSceneChat = true, transitionOpen, onEnterChat, onExitChat, onAdvanceScene,
 }: Props) {
   const [more, setMore] = useState(false);
   const [batch, setBatch] = useState<{ turn: string; ideas: Suggestion[]; inspiring: boolean }>();
@@ -63,7 +59,7 @@ export function Composer({
   const scene = s.scene_play_mode;
   const last = s.messages.at(-1)!;
   const choices = active(last).choices;
-  const turn = last.id + ":" + last.active_index + ":" + s.limitless_mode + ":" + inSceneChat;
+  const turn = last.id + ":" + last.active_index + ":" + s.limitless_mode;
   if (batch && batch.turn !== turn) setBatch(undefined);
   const ideas = batch?.ideas ?? [];
   const inspiring = batch?.inspiring ?? false;
@@ -79,13 +75,10 @@ export function Composer({
   }
   useLayoutEffect(() => {
     const el = textarea.current;
-    if (!el) {
-      if (transitionOpen) footer.current?.querySelector<HTMLButtonElement>(".scene-transition")?.focus();
-      return;
-    }
+    if (!el) return;
     el.style.height = "auto";
     el.style.height = el.scrollHeight + "px";
-  }, [input, inSceneChat, transitionOpen]);
+  }, [input]);
   useEffect(() => {
     function outside(e: PointerEvent) {
       if (!footer.current?.contains(e.target as Node)) {
@@ -118,34 +111,7 @@ export function Composer({
   }
   return (
     <footer ref={footer} className="console">
-      {!inSceneChat && (
-        <div className="scene-director-console" aria-label="切换至下一幕场景">
-          {pending ? (
-            <button className="scene-transition" onClick={stop} title="停止生成"><Square /> 停止生成</button>
-          ) : (
-            <>
-              <div className="scene-next">
-                <strong>🎬 推动下一步主线 → 切入《{s.next_scene_title || "自由新幕"}》</strong>
-                <span>📍 {s.next_scene_location || "下一场景"}</span>
-              </div>
-              <div className="scene-options">
-                {s.transition_options?.map((choice, i) => (
-                  <button className="scene-transition" key={i} disabled={busy} onClick={() => onAdvanceScene?.(choice)}>
-                    <b>0{i + 1}</b> {choice}
-                  </button>
-                ))}
-                <button className="scene-transition direct" disabled={busy} onClick={() => onAdvanceScene?.()}>
-                  直接切入下一幕 →
-                </button>
-              </div>
-              <button className="scene-stay" disabled={busy} onClick={onEnterChat}>
-                💬 留在本幕自由聊天 <small>在「{s.current_location}」内自由对话 / 调情 / 探索线索</small>
-              </button>
-            </>
-          )}
-        </div>
-      )}
-      {inSceneChat && scene && !pending && (
+      {scene && !pending && (
         <div className="choices">
           {choices.map((choice, i) => (
             <button className="option" key={i} disabled={busy} onClick={() => submit(choice)}>
@@ -155,7 +121,7 @@ export function Composer({
           ))}
         </div>
       )}
-      {inSceneChat && !scene && !pending && !input.trim() && choices.length > 0 && (
+      {!scene && !pending && !input.trim() && choices.length > 0 && (
         <div className="chat-choices" aria-label="剧情推进选项">
           {choices.map((choice, i) => (
             <button
@@ -172,35 +138,7 @@ export function Composer({
           ))}
         </div>
       )}
-      {inSceneChat && onExitChat && (
-        <button className="scene-exit" disabled={busy} onClick={onExitChat}>← 退出闲聊 · 去切下一幕</button>
-      )}
-      <div className="quick">
-        <button disabled={busy} onClick={() => open("persona")} title="玩家角色卡">
-          <ContactRound />
-          角色卡
-        </button>
-        <button disabled={busy} onClick={() => open("pins")} title="已置顶记忆">
-          <Pin />
-          已置顶 {s.pinned_memories.length || ""}
-        </button>
-        {inSceneChat && <button
-          disabled={busy}
-          onClick={toggle}
-          title={scene ? "沉浸聊天模式" : "ScenePlay 全屏剧场模式"}
-        >
-          {scene ? <MessagesSquare /> : <Clapperboard />}
-          {scene ? "沉浸聊天" : "ScenePlay"}
-        </button>}
-        <button disabled={busy} onClick={() => open("diary")} title="羁绊手账">
-          <BookHeart />
-          羁绊手账
-        </button>
-        {!inSceneChat && (
-          <button disabled={busy} aria-expanded={more} onClick={() => setMore(!more)}>更多功能 <Plus /></button>
-        )}
-      </div>
-      {inSceneChat && <div className="compose">
+      <div className="compose">
         <button
           className="icon bulb"
           title="接戏灵感"
@@ -256,7 +194,7 @@ export function Composer({
             {pending ? <Square size={15} fill="currentColor" /> : busy ? <Loading /> : <ArrowUp />}
           </button>
         </div>
-      </div>}
+      </div>
       {more && (
         <div className="more pop">
           {features.map(([id, label, Icon, cost]) => (
@@ -264,11 +202,12 @@ export function Composer({
               key={id}
               onClick={() => {
                 setMore(false);
-                open(id);
+                if (id === "scene_toggle") toggle();
+                else open(id);
               }}
             >
               <Icon />
-              <span>{label}</span>
+              <span>{id === "scene_toggle" && scene ? "标准双栏布局" : label}</span>
               {cost && <small className="cost-tag">{cost}</small>}
             </button>
           ))}

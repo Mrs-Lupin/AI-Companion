@@ -13,7 +13,6 @@ import {
   LockKeyhole,
   KeyRound,
   ShieldCheck,
-  Zap,
   PanelLeftClose,
   BookKey,
 } from "lucide-react";
@@ -76,23 +75,6 @@ function VideoLoop({ src, muted, asleep, actor = false }: StageVideoProps) {
   );
 }
 
-function ScoringGuide() {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className="scoring-guide">
-      <button aria-expanded={open} onClick={() => setOpen(!open)}>? 羁绊评判标准</button>
-      {open && (
-        <div>
-          <p><b>上升 +2 ~ +10</b>　看穿口是心非、危机护短、默契配合或亲密升温。首次触碰隐藏线索额外 +2 ~ +4。</p>
-          <p><b>下降 -1 ~ -8</b>　敷衍欺骗、恶语驱赶，或未开 Limitless 时初遇强行冒犯。</p>
-          <p>张力随冲突或暧昧升高，放松时回落。</p>
-          <p>好感 ≥ 26 或发现 2 条秘密，进入试探动摇期并解锁手记。好感 ≥ 55 或发现 3 条秘密，进入卸防倾心期，解锁手记与纪念拍立得。持续互动也可能提前解锁。</p>
-        </div>
-      )}
-    </div>
-  );
-}
-
 export function Dossier({
   s,
   c,
@@ -124,12 +106,10 @@ export function Dossier({
   const [motionPaused, setMotionPaused] = useState(false);
   const readyMomentVideo = s.moments.findLast((m) => m.video_status === "ready" && m.video_url)?.video_url;
   const stageVideo = safeImage(s.active_video_url || c.cover_video_url || readyMomentVideo || "");
-  const rendering = c.cover_video_status === "running";
   const count = s.unlocked_secret_count + "/" + c.secret_count;
   const stats = [
-    [Heart, "好感度", s.affection, "好感"],
-    [ShieldCheck, "信任度", s.trust, "信任"],
-    [Zap, "戏剧张力", s.tension, "张力"],
+    [Heart, "好感度", s.affection],
+    [ShieldCheck, "信任度", s.trust],
   ] as const;
   const isStage = view === "stage";
   return (
@@ -153,13 +133,10 @@ export function Dossier({
         {Array.from({ length: 6 }, (_, i) => <i key={i} />)}
       </div>
       <div className="stage-top-bar">
-        <div className="stage-switch">
-          <button aria-pressed={isStage} onClick={() => setView("stage")}>✦ 立绘舞台</button>
-          <button aria-pressed={!isStage} onClick={() => setView("dossier")}>
-            线索档案 <span>{count}</span>
-          </button>
-        </div>
-        {stageVideo && videoEnabled ? (
+        <button className="stage-switch" onClick={() => setView(isStage ? "dossier" : "stage")}>
+          {isStage ? "档案 · 线索 " + count : "← 返回立绘"}
+        </button>
+        {isStage && stageVideo && videoEnabled && (
           <>
             <button
               title={motionPaused ? "恢复微动态呼吸视频" : "暂停动态视频（切换静态呼吸）"}
@@ -175,10 +152,6 @@ export function Dossier({
               </button>
             )}
           </>
-        ) : !stageVideo && generateCover && isStage && (
-          <button onClick={generateCover} disabled={busy || rendering}>
-            {rendering ? "动态渲染中…" : "✦ 动态立绘"}
-          </button>
         )}
         {hide && <button onClick={hide} title="收起舞台"><PanelLeftClose /></button>}
       </div>
@@ -204,23 +177,14 @@ export function Dossier({
               <div className="stage-title">
                 <h2 className="truncate">{c.name}</h2>
                 <span className="stage-label">{s.stage_label}</span>
+                <span className="stage-affection"><Heart size={13} fill="currentColor" /> {s.affection}</span>
                 {s.limitless_mode && <span className="limit-tag">Limitless</span>}
               </div>
               <div className="stage-presence">
-                <Smile /><span className="truncate" title={s.current_mood}>{s.current_mood}</span>
-                <MapPin /><span className="truncate" title={s.current_location}>{s.current_location}</span>
+                <span className="truncate" title={s.current_mood}>{s.current_mood}</span>
+                ·
+                <span className="truncate" title={s.current_location}>{s.current_location}</span>
               </div>
-              <div className="stage-telemetry">
-                {stats.map(([, label, value, shortLabel]) => (
-                  <div key={label}>
-                    {shortLabel} <b>{value}</b>
-                    <div><i style={{ width: Math.abs(value) + "%" }} /></div>
-                  </div>
-                ))}
-                <button onClick={() => setView("dossier")}>解锁秘密 {count}</button>
-              </div>
-              <ScoringGuide />
-              {c.cover_video_error && !stageVideo && generateCover && <small role="alert">{c.cover_video_error}</small>}
             </>
           )}
         </div>
@@ -230,6 +194,13 @@ export function Dossier({
             <h2 className="truncate">{c.name}</h2>
             <span className="stage-label">{s.stage_label}</span>
           </div>
+          {(c.synopsis || c.chapter_clue) && (
+            <section className="backstory">
+              <h3>故事前史</h3>
+              {c.synopsis && <p>{c.synopsis}</p>}
+              {c.chapter_clue && <p><KeyRound size={14} /> {c.chapter_clue}</p>}
+            </section>
+          )}
           {c.cover_video_url && s.active_video_url !== c.cover_video_url && (
             <button className="mt-2 text-xs text-violet-200" disabled={busy}
               onClick={() => activateVideo(c.cover_video_url!)}>
@@ -259,7 +230,6 @@ export function Dossier({
               {s.character_outfit}
             </span>
           </div>
-          <ScoringGuide />
           <div className="stats">
             {stats.map(([Icon, label, value]) => (
               <div key={label}>

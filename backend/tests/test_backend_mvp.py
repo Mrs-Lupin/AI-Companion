@@ -4087,6 +4087,52 @@ def test_scene_chapters_and_legacy_cards(client):
     assert all(len(ch["transition_options"]) == 2 for ch in scenes)
 
 
+def test_builtin_auto_scene_transition_via_messages(client):
+    s = start(client, PEI)
+    first = turn(client, s, "一起去侧门吧。")
+    assert first["session"]["scene_turn_count"] == 1
+    assert first["session"]["current_location"] == s["current_location"]
+    game = Game.load(s["id"])
+    upcoming = default_scene_chapters(game.character)[1]
+    prompt = str(build_prompt(game.character, game.persona, game.session, game.history, [], game.entries,
+                              next_scene=upcoming))
+    assert "第1、2项" in prompt and f"第3项自然写出动身前往「{upcoming['location']}」" in prompt
+    second = turn(client, s, "我们走吧。")
+    assert second["session"]["scene_turn_count"] == 2
+    option = state.active(second["assistant_message"])["choices"][2]
+    assert option == s["transition_options"][0]
+    stay = turn(client, s, "先别走，去侧门的事稍后再说。")
+    before = stay["session"]
+    assert before["scene_index"] == 0 and before["scene_turn_count"] == 3
+    assert before["current_location"] == s["current_location"]
+
+    for action in (option, "一起去侧门吧。", "我们走吧。"):
+        cut = turn(client, s, action)
+        assert cut["user_message"]["role"] == "user" and state.active(cut["user_message"])["content"] == action
+        delta = state.active(cut["assistant_message"])["state_delta"]
+        assert delta["scene_advance"] and delta["scene_title"] == s["next_scene_title"]
+        assert cut["session"]["scene_index"] == 1 and cut["session"]["scene_turn_count"] == 0
+        assert cut["session"]["current_location"] == delta["current_location"] == s["next_scene_location"]
+        url = path(s) + "/messages/" + cut["assistant_message"]["id"]
+        reroll = state.active(post(client, url + "/reroll")["message"])
+        assert reroll["state_delta"] == delta and action.rstrip("。") in reroll["content"]
+        restored = client.delete(url).json()
+        assert restored["messages"][-1]["id"] == stay["assistant_message"]["id"]
+        for key in ("scene_index", "scene_turn_count", "current_location", "turn_count", "affection", "triggered_lore_ids"):
+            assert restored[key] == before[key]
+
+    assert turn(client, s, "我不想去侧门。")["session"]["scene_index"] == 0
+    for index in range(1, 4):
+        moved = turn(client, s, "进入下一幕")["session"]
+        assert moved["scene_index"] == index
+    turn(client, s, "你听到了吗？")
+    turn(client, s, "再等一等。")
+    assert turn(client, s, "你带了什么？")["session"]["scene_index"] == 3
+    frames = read_sse(client.post(path(s) + "/messages", json={"content": "我们走吧", "stream": True}))
+    assert frames[-1][0] == "done"
+    assert frames[-1][1]["session"]["current_location"] == moved["next_scene_location"]
+
+
 def test_scene_advance_chat_stream_and_rewind(client):
     s = start(client, PEI)
     url = path(s) + "/advance-scene"

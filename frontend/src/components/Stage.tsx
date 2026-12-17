@@ -8,12 +8,11 @@ import {
   Volume2,
   VolumeX,
   ArrowLeft,
-  ChevronDown,
+  Clapperboard,
   GitBranch,
   BookHeart,
   Infinity as InfinityIcon,
   PanelLeftOpen,
-  Eye,
   Trash2,
   Pin,
   KeyRound,
@@ -196,32 +195,6 @@ function usePhotoVideo(src: string | undefined, covered: boolean) {
   return frame;
 }
 
-function SceneDirectorBar({ s, c, chatting, busy, enter, exit }: Game & {
-  chatting: boolean; busy: boolean; enter: () => void; exit: () => void;
-}) {
-  const number = (s.scene_index ?? 0) + 1;
-  const goal = s.current_scene_goal || c.chapter_goal;
-  return (
-    <header className="scene-director-bar" aria-label="主线幕景台">
-      <div>
-        <div className="scene-heading">
-          <span>第 {number} / {Math.max(c.scene_chapters?.length || 4, number)} 幕</span>
-          <strong>{s.current_scene_title || s.current_location}</strong>
-          <span>📍 {s.current_location}</span>
-        </div>
-        <p className="truncate" title={goal}>{goal}</p>
-      </div>
-      <div className="scene-modes">
-        <button disabled={busy} aria-pressed={!chatting} onClick={exit}>🎬 主线幕景</button>
-        <button disabled={busy} aria-pressed={chatting} onClick={enter}>
-          💬 本幕自由闲聊 <b>{s.scene_turn_count ?? 0}</b>
-        </button>
-        {chatting && <button disabled={busy} onClick={exit}>退出闲聊 · 推进下一幕 →</button>}
-      </div>
-    </header>
-  );
-}
-
 function Player({
   initial,
   initialSettings,
@@ -244,16 +217,6 @@ function Player({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState<{ messages: string[]; diary?: string }>();
-  const [inSceneChat, setInSceneChat] = useState(false);
-  const [transitionOpen, setTransitionOpen] = useState(false);
-  function enterChat() {
-    setTransitionOpen(false);
-    setInSceneChat(true);
-  }
-  function exitChat() {
-    setInSceneChat(false);
-    setTransitionOpen(true);
-  }
   const [pending, setPending] = useState("");
   const [statusLabel, setStatusLabel] = useState("");
   const [branchPoint, setBranchPoint] = useState<string>();
@@ -269,7 +232,7 @@ function Player({
   const [developing, setDeveloping] = useState<"snap" | "video">();
   const [rewindTarget, setRewindTarget] = useState<string>();
   const [upgradePrompt, setUpgradePrompt] = useState<string>();
-  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [navOpen, setNavOpen] = useState(false);
   const navMenuRef = useRef<HTMLDivElement>(null);
   const lock = useRef(false);
   const controller = useRef<AbortController | null>(null);
@@ -343,12 +306,12 @@ function Player({
   }, []);
 
   useEffect(() => {
-    if (!mobileNavOpen) return;
+    if (!navOpen) return;
     const onPointer = (e: PointerEvent) => {
-      if (!navMenuRef.current?.contains(e.target as Node)) setMobileNavOpen(false);
+      if (!navMenuRef.current?.contains(e.target as Node)) setNavOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setMobileNavOpen(false);
+      if (e.key === "Escape") setNavOpen(false);
     };
     document.addEventListener("pointerdown", onPointer);
     document.addEventListener("keydown", onKey);
@@ -356,7 +319,7 @@ function Player({
       document.removeEventListener("pointerdown", onPointer);
       document.removeEventListener("keydown", onKey);
     };
-  }, [mobileNavOpen]);
+  }, [navOpen]);
 
   useEffect(() => {
     if (c.is_builtin || c.avatar_url || !(c.avatar_svg || "").trim().startsWith("<svg")) return;
@@ -557,39 +520,26 @@ function Player({
     setPartial("");
     setStatusLabel("");
   }
-  function send(text: string) {
-    return playTurn(text, false);
+  function toggleLayout() {
+    void run(() => update({ scene_play_mode: !scene }));
   }
-  function advanceScene(choice?: string) {
-    return playTurn(choice || "", true);
-  }
-  async function playTurn(text: string, advancing: boolean) {
+  async function send(text: string) {
     let stopped = false;
     const ok = await run(async () => {
       const ctrl = new AbortController();
       controller.current = ctrl;
-      setPending(text || "切换至下一幕场景");
-      if (advancing) setStatusLabel("正在切换场景与铺陈下一幕…");
+      setPending(text);
       setPartial("");
       try {
         const append = (chunk: string) => {
           setStatusLabel("");
           setPartial((v) => v + chunk);
         };
-        const t = advancing
-          ? await api.advanceScene(s.id, text || undefined, append, ctrl.signal, setStatusLabel)
-          : await api.turn(s.id, text, append, ctrl.signal, setStatusLabel);
+        const t = await api.turn(s.id, text, append, ctrl.signal, setStatusLabel);
         const delta = t.session.affection - s.affection;
-        const trust = t.session.trust - s.trust;
-        const reason = active(t.assistant_message).state_delta?.reason;
-        const signed = (value: number) => (value > 0 ? "+" : "") + value;
-        const score = (s.affection >= 100 && delta === 0 ? "好感度已满 (100 MAX)" : "好感 " + signed(delta))
-          + (trust ? " · 信任 " + signed(trust) : "")
-          + (typeof reason === "string" && reason ? "（" + reason + "）" : "");
-        if (advancing) {
-          setInSceneChat(false);
-          setTransitionOpen(false);
-        }
+        const stateDelta = active(t.assistant_message).state_delta;
+        const why = typeof stateDelta?.reason === "string" ? stateDelta.reason : "";
+        const advanced = Boolean(stateDelta?.scene_advance);
         // A done frame contains SessionInfo, not the nested collections of a full session.
         const ids = new Set(t.session.triggered_lore_ids);
         const fresh = t.newly_triggered_lores.filter((hit) =>
@@ -611,21 +561,16 @@ function Player({
           .filter((l) => ids.has(l.id))
           .map(({ id, title, category, content }) => ({ id, title, category, content: content || "" }));
         applySnapshot({ s: updated, c: profile });
-        notify(
-          [
-            ...fresh.map((l) => "解锁隐藏线索：【" + l.title + "】"),
-            ...(advancing ? ["✦ 已进入第 " + ((updated.scene_index ?? 0) + 1) + " 幕：【" + updated.current_scene_title + "】"] : []),
-            score,
-          ],
-          t.new_diary?.title,
-        );
+        const lines = fresh.map((l) => "解锁隐藏线索：【" + l.title + "】");
+        if (advanced) lines.push("✦ 场景切换至「" + updated.current_location + "」");
+        if (delta) lines.push("好感 " + (delta > 0 ? "+" : "") + delta + (why ? " · " + why : ""));
+        else if (s.affection >= 100 && why) lines.push("好感度已满 · " + why);
+        if (lines.length || t.new_diary) notify(lines, t.new_diary?.title);
       } catch (e) {
         // A late stop can race a committed done frame. Reconcile before allowing another send.
         const saved = await load(s.id);
         applySnapshot(saved);
-        if (saved.s.turn_count > s.turn_count && (advancing
-          ? saved.s.scene_index === (s.scene_index ?? 0) + 1
-          : saved.s.messages.at(-2)?.variants[0]?.content === text)) {
+        if (saved.s.turn_count > s.turn_count && saved.s.messages.at(-2)?.variants[0]?.content === text) {
           if (saved.s.diaries.length > s.diaries.length) notify([], saved.s.diaries.at(-1)?.title);
           return;
         }
@@ -774,154 +719,70 @@ function Player({
           </button>
           <button className="identity" title="角色档案与线索" onClick={() => show("profile")} disabled={busy}>
             <Portrait character={c} />
-            <span className="truncate">{c.name}</span>
-            {totalLores > 0 && (
-              <small className="nav-clue min-[831px]:hidden">
-                <KeyRound size={11} />
-                {unlockedLores}/{totalLores}
-              </small>
-            )}
+            <span className="identity-text">
+              <span className="truncate">{c.name}</span>
+              <small className="nav-location truncate" title={s.current_location}>📍 {s.current_location}</small>
+            </span>
           </button>
-          {c.title && c.title !== c.name && <span className="story-title truncate">{c.title}</span>}
           <div className="ml-auto flex shrink-0 items-center gap-2">
             {wallet.badge}
-            <div className="flex items-center gap-2 max-sm:hidden!">
-              {videoBg && (
-                <>
-                  {!leftStageVisible && (
-                    <button className="icon" title="开关动态背景环境音" aria-pressed={!videoMuted} onClick={toggleAudio}>
-                      {videoMuted ? <VolumeX /> : <Volume2 />}
-                    </button>
-                  )}
-                  <button className="icon" title="切换回静态背景" aria-pressed={true} disabled={busy}
-                    onClick={() => run(async () => {
-                      await update({ active_video_url: "" });
-                      setAudibleVideo(undefined);
-                    })}>
-                    <Film />
-                  </button>
-                </>
-              )}
-              {isAdmin && (
-                <Link href="/admin" className="icon" title="运营后台" aria-label="运营后台"><Activity /></Link>
-              )}
-              {(isAdmin || !hasLiveModel(settings)) && (
-                <button
-                  className="icon"
-                  title={titles.settings}
-                  aria-label={titles.settings}
-                  disabled={busy}
-                  onClick={() => show("settings")}
-                >
-                  <Settings2 />
-                </button>
-              )}
-              {s.diaries.length > 0 && (
-                <button
-                  className="gold"
-                  title={notice?.diary ? "羁绊里程碑 · 新私密手记" : "查看私密手记"}
-                  onClick={() => show("diary")}
-                >
-                  <BookHeart />
-                  <span>{notice?.diary ? "私密手记已更新" : "私密手记"}</span>
-                </button>
-              )}
-              <button className="branch" disabled={busy} onClick={() => open("timelines")} title="切换故事线">
-                <GitBranch />
-                {s.parent_session_id ? "平行分支" : "主线"}
-                <ChevronDown size={14} />
-              </button>
-              <button
-                disabled={busy}
-                className="limit"
-                aria-pressed={s.limitless_mode}
-                title="Limitless 无限制（每轮 2 水晶）"
-                onClick={() => run(() => update({ limitless_mode: !s.limitless_mode }))}
-              >
-                <InfinityIcon /> <span>Limitless 无限制</span>
-              </button>
-            </div>
-            <div ref={navMenuRef} className="relative sm:hidden">
+            <button
+              disabled={busy}
+              className="limit"
+              aria-pressed={s.limitless_mode}
+              aria-label="Limitless"
+              title="Limitless 无限制（每轮 2 水晶）"
+              onClick={() => run(() => update({ limitless_mode: !s.limitless_mode }))}
+            >
+              <InfinityIcon /> <span>Limitless</span>
+            </button>
+            <div ref={navMenuRef} className="relative">
               <button
                 type="button"
                 className="icon"
                 title="剧场菜单"
                 aria-label="剧场菜单"
-                aria-expanded={mobileNavOpen}
-                onClick={() => setMobileNavOpen((v) => !v)}
+                aria-expanded={navOpen}
+                onClick={() => setNavOpen((v) => !v)}
               >
                 <MoreHorizontal />
               </button>
-              {mobileNavOpen && (
-                <div className="mobile-stage-menu">
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => {
-                      setMobileNavOpen(false);
-                      show("profile");
-                    }}
-                  >
-                    <KeyRound size={15} />
-                    角色档案 &amp; 故事书
-                    {totalLores > 0 && <small className="ml-auto">{unlockedLores}/{totalLores}</small>}
+              {navOpen && (
+                <div className="stage-menu" onClick={() => setNavOpen(false)}>
+                  <button disabled={busy} onClick={() => show("profile")}>
+                    <KeyRound /> 角色档案 &amp; 故事书
+                    <small className="ml-auto">{unlockedLores}/{totalLores}</small>
                   </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => {
-                      setMobileNavOpen(false);
-                      show("diary");
-                    }}
-                  >
-                    <BookHeart size={15} className={s.diaries.length > 0 ? "text-amber-300" : ""} />
-                    私密手记
+                  <button disabled={busy} onClick={() => show("diary")}>
+                    <BookHeart /> 私密手记
                     <small className="ml-auto">{s.diaries.length} 篇</small>
                   </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => {
-                      setMobileNavOpen(false);
-                      open("timelines");
-                    }}
-                  >
-                    <GitBranch size={15} />
-                    切换故事线
+                  <button disabled={busy} onClick={() => open("timelines")}>
+                    <GitBranch /> 切换故事线
                     <small className="ml-auto">{s.parent_session_id ? "平行分支" : "主线"}</small>
                   </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    aria-pressed={s.limitless_mode}
-                    onClick={() => {
-                      setMobileNavOpen(false);
-                      void run(() => update({ limitless_mode: !s.limitless_mode }));
-                    }}
-                  >
-                    <InfinityIcon size={15} />
-                    Limitless 无限制
-                    <small className="ml-auto">{s.limitless_mode ? "已开启" : "💎2/轮"}</small>
+                  <button disabled={busy} onClick={toggleLayout}>
+                    <Clapperboard /> {scene ? "切换标准剧场布局" : "切换全屏沉浸模式"}
                   </button>
+                  {videoBg && (
+                    <>
+                      <button aria-pressed={!videoMuted} onClick={toggleAudio}>
+                        {videoMuted ? <VolumeX /> : <Volume2 />} 开关背景音
+                      </button>
+                      <button disabled={busy} onClick={() => run(async () => {
+                        await update({ active_video_url: "" });
+                        setAudibleVideo(undefined);
+                      })}>
+                        <Film /> 切回静态背景
+                      </button>
+                    </>
+                  )}
                   {(isAdmin || !hasLiveModel(settings)) && (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => {
-                        setMobileNavOpen(false);
-                        show("settings");
-                      }}
-                    >
-                      <Settings2 size={15} />
-                      {titles.settings}
+                    <button disabled={busy} onClick={() => show("settings")}>
+                      <Settings2 /> {titles.settings}
                     </button>
                   )}
-                  {isAdmin && (
-                    <Link href="/admin" onClick={() => setMobileNavOpen(false)}>
-                      <Activity size={15} />
-                      运营后台
-                    </Link>
-                  )}
+                  {isAdmin && <Link href="/admin"><Activity /> 运营后台</Link>}
                 </div>
               )}
             </div>
@@ -969,27 +830,8 @@ function Player({
           )}
           <section className="chat glass">
             <p className="compliance">虚构剧情 · 所有角色均设定为 18 周岁以上成年人</p>
-            <SceneDirectorBar s={s} c={c} chatting={inSceneChat} busy={busy} enter={enterChat} exit={exitChat} />
-            <details className="summary">
-              <summary>
-                <Eye />
-                上帝视角前史 &amp; 人物暗线观察
-                <ChevronDown className="ml-auto" />
-              </summary>
-              <div>
-                <p>{c.synopsis}</p>
-                <p>
-                  <KeyRound />
-                  {c.chapter_clue}
-                </p>
-              </div>
-            </details>
             <Story
-              key={String(scene) + ":" + inSceneChat}
-              inSceneChat={inSceneChat}
-              onEnterSceneChat={enterChat}
-              firstTitle={c.scene_chapters?.[0]?.title || c.title}
-              initialLocation={c.initial_location}
+              key={String(scene)}
               voice={voice}
               session={s}
               pending={pending}
@@ -1011,19 +853,13 @@ function Player({
               <OfflineBanner chat readOnly={!isAdmin} busy={busy} open={() => show("settings")} />
             )}
             <Composer
-              key={s.id + ":" + (s.scene_index ?? 0)}
-              inSceneChat={inSceneChat}
-              transitionOpen={transitionOpen}
-              onEnterChat={enterChat}
-              onExitChat={exitChat}
-              onAdvanceScene={advanceScene}
               s={s}
               busy={busy}
               pending={!!pending}
               send={send}
               stop={stop}
               open={open}
-              toggle={() => run(() => update({ scene_play_mode: !scene }))}
+              toggle={toggleLayout}
               inspire={requestIdeas}
             />
           </section>
@@ -1051,7 +887,7 @@ function Player({
             </p>
           )}
           {notice.messages.map((line, i) => (
-            <p key={i}>{line}</p>
+            <p key={i}>{line.startsWith("好感") && <Heart size={13} fill="currentColor" />} {line}</p>
           ))}
         </div>
       )}

@@ -576,6 +576,44 @@ def scene_at(chapters, index, current_location, choice=""):
                 transition_options=["在天亮前一起兑现约定", "换个安静的地方聊起未了心事"], continuation=True)
 
 
+def auto_target_scene(character: dict, session: dict, text: str) -> dict | None:
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+    chapters = default_scene_chapters(character)
+    index = session.get("scene_index", 0)
+    location = session["current_location"]
+    current = scene_at(chapters, index, location)
+    # A normal turn is dialogue or action, never a literal place name for a free continuation.
+    upcoming = scene_at(chapters, index + 1, location)
+    if re.search(r"进入下一幕|切(?:到|换|入)下一幕|换个场景|切换场景", cleaned):
+        return upcoming
+    if session.get("scene_turn_count", 0) < 2:
+        return None
+    if re.search(r"(?:别|不要|不许|不想|不准|先别|暂不)(?:走|离开|出去|出城|动身|换地方|去|前往|带我走|跟你走)", cleaned):
+        return None
+
+    action = re.sub(r"\W", "", cleaned)
+    for option in current.get("transition_options") or ():
+        cue = re.sub(r"\W", "", option)
+        if cleaned == option or (len(cue) >= 4 and cue in action) or (len(action) >= 6 and action in cue):
+            return upcoming
+
+    destination = upcoming["location"]
+    if re.search(r"去|到|走|往|进|出|回|换|移|带|跟|陪|转", cleaned):
+        place = re.search(r"(?:露台|侧门|天台|面馆|展柜|展厅|马车|渡口|吧台|琴房|观测台|舞池|餐车|寒潭|梅林|后院|走廊|档案室|医务室|客栈)$",
+                          destination)
+        # A leading wardrobe action takes precedence over an invitation using only a short place name.
+        removal = re.match(r"(?:脱下|脱掉|摘下|取下|解下|卸下)([^，,。！？]{1,10})[，,]", cleaned)
+        changing = removal and removal[1] in session.get("character_outfit", "")
+        if destination in cleaned or (place and place.group() in cleaned and not changing):
+            return upcoming
+    if re.search(r"(?:我们|咱们|一起|跟你|带你|陪你|拉着你|牵着你|这就|现在就)?"
+                 r"(?:走吧|我们走|跟你走|带你走|带我走|离开这里|离开这儿|换个地方|出去聊|出去说|去外头|推门出去|出门吧|上车吧|出城吧|动身吧|出发吧|带路吧)", cleaned):
+        return upcoming
+    return None
+
+
 def session_info(s, c, entries, conn=None):
     if conn is None:
         with db.connect() as reader:
@@ -775,9 +813,13 @@ class Game:
     async def reply(self, text, hits, delta, *, angle=0, twist=False, stream=False, recalled=(), target=None):
         """Yield display text and then the complete, persistable variant."""
         c, p, s = self.character, self.persona, self.session
+        upcoming = None
+        if not target and s.get("scene_turn_count", 0) >= 1:
+            chapters = default_scene_chapters(c)
+            upcoming = scene_at(chapters, s.get("scene_index", 0) + 1, s["current_location"])
         prompt = build_prompt(c, p, s, self.history, hits, self.entries, angle, recalled,
                               mode="scene_transition" if target else "in_scene_chat",
-                              target_scene=target, transition_choice=text if target else None)
+                              next_scene=upcoming, target_scene=target, transition_choice=text if target else None)
         offline = ""
         if not self.config.api_key:
             if target:
@@ -812,13 +854,17 @@ class Game:
                     proposed = router.state.get("location")
                     if isinstance(proposed, str) and re.fullmatch(r"[^<>\r\n]{1,120}", proposed.strip()):
                         location = proposed.strip()
-                delta.update(scene_advance=True, scene_index=target["index"], current_location=location)
+                delta.update(scene_advance=True, scene_index=target["index"], scene_title=target["title"],
+                             current_location=location)
         choices = router.choices
         if not choices:
             future = s.copy()
             if delta:
                 state.apply_delta(future, delta)
             choices = [x["content"] for x in inspirations(self.entries, future, content)]
+            if upcoming and future.get("scene_turn_count", 0) >= 2:
+                current = scene_at(chapters, future.get("scene_index", 0), future["current_location"])
+                choices[2] = current["transition_options"][0]
         yield variant(content, router.model_used, hits, choices, delta)
 
 
@@ -1093,7 +1139,6 @@ async def play(game, body, receipt=None):
     try:
         s, c, entries = game.session, game.character, game.entries
         sid = s["id"]
-        target = None
         if isinstance(body, schemas.AdvanceSceneRequest):
             text = (body.choice or "").strip()
             index = s["scene_index"] + 1
@@ -1105,6 +1150,7 @@ async def play(game, body, receipt=None):
             query = text or f"{target['title']} {target['goal']}"
         else:
             content = query = text = body.content
+            target = auto_target_scene(c, s, text)
             user = message(sid, len(game.history) + 1, "user", variant(content, "user"))
         game.history.append(user)
         hits, pending, recalled = await game.context(query)
@@ -1121,7 +1167,7 @@ async def play(game, body, receipt=None):
         previous_stage = state.current_stage(s, entries)
         v = state.active(reply)
         state.apply_delta(s, v["state_delta"])
-        if target and target["location"] != s["current_location"]:
+        if isinstance(body, schemas.AdvanceSceneRequest) and target and target["location"] != s["current_location"]:
             content = content.replace(marker, f"【第 {index + 1} 幕 · {target['title']}｜{s['current_location']}】", 1)
             state.active(user)["content"] = content
         s["memory_sheet"] = memory.update_sheet_locally(
@@ -1256,7 +1302,8 @@ async def reroll(session_id: str, user: CurrentUser, message_id: str) -> schemas
         else:
             target = None
             if delta and delta.get("scene_advance"):
-                text = text.partition("】")[2].strip()
+                if twist:
+                    text = text.partition("】")[2].strip()
                 target = scene_at(default_scene_chapters(game.character), delta["scene_index"],
                                   past.session["current_location"], text)
                 target["location"] = delta["current_location"]
